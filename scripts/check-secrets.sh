@@ -53,7 +53,13 @@ pats=(
   'sk-[A-Za-z0-9]{32,}'                                     # OpenAI-style ключи
 )
 
-hits=$(git grep -I -n -E "${pats[@]}" -- . "${LOCK_EXCL[@]}" 2>/dev/null | grep -v '# *public-placeholder' || true)
+pattern_args=()
+for pattern in "${pats[@]}"; do pattern_args+=(-e "$pattern"); done
+raw_hits=$(git grep -I -n -E "${pattern_args[@]}" -- . "${LOCK_EXCL[@]}" 2>/dev/null)
+scan_status=$?
+if [ "$scan_status" -gt 1 ]; then say_fail "ошибка выполнения git grep — сканирование не завершено"; fi
+# Never print credential values into CI logs; only file and line numbers.
+hits=$(printf '%s\n' "$raw_hits" | grep -v '# *public-placeholder' | cut -d: -f1-2 || true)
 if [ -n "$hits" ]; then
   say_fail "найдены паттерны секретных токенов/ключей:
 $hits"
@@ -70,7 +76,7 @@ if [ -n "$secret_named" ]; then
   if [ -n "$suspicious" ]; then
     say_fail "длинные hex/base64-константы рядом с KEY/SECRET/TOKEN/PASSWORD (проверьте глазами:
 это значение секрета или безопасный дефолт? если дефолт — маркер # public-placeholder):
-$suspicious"
+$(printf '%s\n' "$suspicious" | cut -d: -f1-2)"
   fi
 fi
 
@@ -86,7 +92,7 @@ bare_hex=$(git grep -I -n -E '(^|[^0-9a-fA-F-])[0-9a-fA-F]{40,}($|[^0-9a-fA-F-])
 if [ -n "$bare_hex" ]; then
   say_fail "голые hex-константы >= 40 символов в исходниках (секрет в коде? если безопасное
 значение — маркер # public-placeholder в конец строки):
-$bare_hex"
+$(printf '%s\n' "$bare_hex" | cut -d: -f1-2)"
 fi
 
 if [ "$fail" -ne 0 ]; then

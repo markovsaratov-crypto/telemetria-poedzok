@@ -1,3 +1,5 @@
+import { ingestClientId } from "../../../../../cloudflare-worker/data-contracts.js";
+import { findExistingSession } from "@/lib/idempotency";
 // POST /api/import/csv — импорт GPS-сессий из CSV (auto-detect columns).
 // Ожидаемые колонки (case-insensitive, любым разделителем , или ;): lat, lon, speed, altitude, accuracy, timestamp, bearing, device_id, client_id, device_name.
 // timestamp может быть: epoch ms, epoch ns, ISO8601.
@@ -147,6 +149,10 @@ export async function POST(request: NextRequest) {
         if (g.clientId == null) {
           g.clientId = csvFallbackClientId(g.deviceId, g.points);
         }
+        if (await findExistingSession(g.deviceId, g.clientId, importerUserId)) {
+          duplicates.push(g.deviceId);
+          continue;
+        }
         const startTime = new Date(g.points[0].timestamp);
         const endTime = new Date(g.points[g.points.length - 1].timestamp);
 
@@ -162,7 +168,7 @@ export async function POST(request: NextRequest) {
             const s = await tx.session.create({
               data: {
                 deviceId: g.deviceId,
-                clientId: g.clientId,
+                clientId: ingestClientId(importerUserId, g.clientId!),
                 deviceName: g.deviceName,
                 startTime,
                 endTime,

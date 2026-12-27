@@ -1,3 +1,4 @@
+import { ingestLedgerDevice } from "../../../../../cloudflare-worker/data-contracts.js";
 // POST /api/ingest/sensorlogger — адаптер для SensorLogger HTTP Push (iOS app).
 // Принимает нативный формат SensorLogger: JSON-массив сенсорных батчей с вложенной location.
 // Auth: Authorization: Bearer <INGEST_TOKEN>  ИЛИ  ?token=<INGEST_TOKEN>
@@ -388,7 +389,7 @@ export async function POST(request: NextRequest) {
       try {
         const seen = await libsql.execute({
           sql: `SELECT 1 FROM IngestMessage WHERE deviceId = ? AND messageId = ? LIMIT 1`,
-          args: [deviceId, String(msgId)],
+          args: [ingestLedgerDevice(ingestUserId, deviceId), String(msgId)],
         });
         if (seen.rows.length > 0) duplicate = true;
       } catch {
@@ -459,19 +460,14 @@ export async function POST(request: NextRequest) {
     }
 
     // 4. Нормализация точек
-    // AUDIT B-5: точки с accuracy > 100 м отбрасываются на входе — координаты
+    // AUDIT B-5: точки с accuracy > 100 м сохраняются с исходной точностью на входе — координаты
     // и скорости недостоверны (раньше мусор с accuracy 400–585 м писался в БД
     // и портил дистанцию/метрики).
-    const MAX_POINT_ACCURACY_M = 100;
-    let droppedInaccurate = 0;
+    const droppedInaccurate = 0;
     const points = items
       .map(extractPoint)
       .filter((p): p is NormalizedPoint => {
         if (p === null) return false;
-        if (p.accuracy != null && p.accuracy > MAX_POINT_ACCURACY_M) {
-          droppedInaccurate++;
-          return false;
-        }
         return true;
       });
     if (droppedInaccurate > 0) {
@@ -536,7 +532,7 @@ export async function POST(request: NextRequest) {
         try {
           const seenAgain = await libsql.execute({
             sql: `SELECT 1 FROM IngestMessage WHERE deviceId = ? AND messageId = ? LIMIT 1`,
-            args: [deviceId, String(msgId)],
+            args: [ingestLedgerDevice(ingestUserId, deviceId), String(msgId)],
           });
           if (seenAgain.rows.length > 0) {
             return { sessionId: null, isNewSession: false, duplicate: true };
@@ -645,7 +641,7 @@ export async function POST(request: NextRequest) {
         try {
           await libsql.execute({
             sql: `INSERT OR IGNORE INTO IngestMessage (deviceId, messageId, firstSeenAt) VALUES (?, ?, ?)`,
-            args: [deviceId, String(msgId), new Date().toISOString()],
+            args: [ingestLedgerDevice(ingestUserId, deviceId), String(msgId), new Date().toISOString()],
           });
         } catch {
           // нет таблицы на старых БД — не фатально

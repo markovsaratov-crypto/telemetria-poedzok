@@ -139,7 +139,7 @@ describe("§B1 validateIngestBody — зеркало zIngestBody без Zod", ()
 });
 
 describe("§B1 normalizeIngestPoints — фильтры канонического роута (F38/F39)", () => {
-  it("микс: валидные + битое время + accuracy 585 м → честные счётчики, сортировка", () => {
+  it("невалидное время отклоняется, accuracy 585 м сохраняется для оценки достоверности", () => {
     // 1789729200 сек = 2026-09-18T11:00:00Z — NOW минус час, формат СЕКУНД
     const { normalized, droppedTimestamp, droppedInaccurate } = normalizeIngestPoints(
       [
@@ -152,9 +152,10 @@ describe("§B1 normalizeIngestPoints — фильтры каноническог
       ],
       NOW
     );
-    expect(normalized).toHaveLength(3);
+    expect(normalized).toHaveLength(4);
     expect(droppedTimestamp).toBe(2);
-    expect(droppedInaccurate).toBe(1);
+    expect(droppedInaccurate).toBe(0);
+    expect(normalized.some(p => p.accuracy === 585)).toBe(true);
     // сортировка по возрастанию timestampMs
     expect(normalized.map((p) => p.timestampMs)).toEqual([...normalized.map((p) => p.timestampMs)].sort((a, b) => a - b));
     expect(normalized[0].timestampMs).toBeLessThan(normalized[2].timestampMs);

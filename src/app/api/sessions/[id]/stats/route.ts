@@ -106,7 +106,7 @@ export async function GET(
     }
 
     // v2.10.0 R6.1: corpus-калибровка EcoScore (§7.3) — кэш 5 мин, общий с батч-роутом
-    const ecoBaselines = await getCorpusEcoBaselines();
+    const ecoBaselines = await getCorpusEcoBaselines(meta.userId ?? null);
     const result = computeSessionStats(
       {
         id,

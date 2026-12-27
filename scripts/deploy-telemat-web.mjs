@@ -1,24 +1,5 @@
 #!/usr/bin/env node
-// scripts/deploy-telemat-web.mjs — v1 (CR-K «деплой сейчас», 2026-10-03).
-// Оркестратор деплоя приложения telemat-web (Next.js 16 + OpenNext Cloudflare)
-// с ОБХОДОМ «мины v24» (docs/OPERATIONS.md §12/§15: последняя версия скрипта —
-// пустой черновик, wrangler deploy / PUT с keep_secrets может унаследовать
-// пустоту и стереть 10 секретов воркера).
-//
-// Стратегия (рунбук §18):
-//   1. preflight — токен CF жив, снапшот деплоя (точка отката), ПАРИТЕТ
-//      секретов репо ↔ прод (логин/ингест/кроны/админ отвечают «не-401» на
-//      значения из секретов репо) — при провале паритета деплой НЕ стартует;
-//   2. build — bunx opennextjs-cloudflare build (cf-proxy-swap внутри);
-//   3. deploy — bunx wrangler deploy (код + vars + ассеты + GATEWAY_SVC);
-//   4. repair-secrets — GET settings: стёртые секреты восстанавливаются
-//      через PUT /workers/scripts/{name}/secrets значениями из секретов репо;
-//      D1_GATEWAY_SECRET при стирании НЕ восстановим (значение только на CF) —
-//      генерируется НОВОЕ + синхронная ротация GATEWAY_SECRET на d1-gateway
-//      (multipart PUT, keep_secrets=true — цепочка версий шлюза чистая);
-//   5. verify — функциональная матрица против сайта (истина — не settings):
-//      логин 200, шлюз /health, биндинги, активный деплой.
-//
+// Stage both Workers, validate bindings, then switch traffic with compensating rollback.
 // Подкоманды:
 //   node scripts/deploy-telemat-web.mjs parity     — только проверки сайта (CF-токен не нужен)
 //   node scripts/deploy-telemat-web.mjs preflight  — parity + CF-снапшоты (нужен токен)
@@ -48,19 +29,6 @@ const SITE = (process.env.SITE || "https://poedzok.fun").replace(/\/$/, "");
 const GATEWAY = (process.env.GATEWAY || "https://d1-gateway.markov-saratov.workers.dev").replace(/\/$/, "");
 const WORKER = process.env.WORKER || "telemat-web";
 const TOKEN = process.env.CLOUDFLARE_API_TOKEN || "";
-
-// Секреты воркера: имя_воркера → env-переменная оркестратора
-const SECRET_SOURCES = {
-  LOGIN_PASSWORD: "LOGIN_PASSWORD",
-  SESSION_SECRET: "SESSION_SECRET",
-  API_KEY: "API_KEY",
-  INGEST_TOKEN: "INGEST_TOKEN",
-  CRON_SECRET: "CRON_SECRET",
-  ADMIN_TOKEN: "ADMIN_TOKEN",
-  GITHUB_BACKUP_ENCRYPTION_KEY: "BACKUP_ENCRYPTION_KEY",
-  GITHUB_TOKEN: "GITHUB_TOKEN",        // опционален: бэкапы живут в GHA (§12)
-  TURSO_AUTH_TOKEN: "TURSO_AUTH_TOKEN" // опционален: Turso-легаси мёртв (§12)
-};
 
 function log(msg) { console.log(msg); }
 function warn(msg) { console.warn("⚠ " + msg); }
@@ -103,7 +71,7 @@ async function parity() {
       body: JSON.stringify({ password: process.env.LOGIN_PASSWORD })
     });
     if (r.status === 200) log("  LOGIN_PASSWORD: 200 ✓ (паритет подтверждён)");
-    else { warn(`  LOGIN_PASSWORD: HTTP ${r.status} — ПАРИТЕТ НАРУШЕН (${r.text.slice(0, 120)})`); blockers++; }
+    else { warn(`  LOGIN_PASSWORD: HTTP ${r.status} — ПАРИТЕТ НАРУШЕН`); blockers++; }
   } else { warn("  LOGIN_PASSWORD: значение не передано — проверка пропущена"); }
 
   if (have("INGEST_TOKEN")) {
@@ -159,8 +127,8 @@ async function cfSnapshot() {
 
   const vs = await cf(`/accounts/${ACCOUNT}/workers/scripts/${WORKER}/versions`);
   if (vs.json?.success) {
-    const list = vs.json.result || [];
-    log(`  Версий всего: ${list.length}; последняя (источник наследования keep_secrets): ${list[list.length - 1]?.id ?? "?"}`);
+    const list = vs.json.result?.items ?? vs.json.result ?? [];
+    log(`  Версий всего: ${list.length}; последняя (источник наследования keep_secrets): ${list[0]?.id ?? "?"}`);
   }
 
   const s = await cf(`/accounts/${ACCOUNT}/workers/scripts/${WORKER}/settings`);
@@ -184,99 +152,96 @@ function build() {
   log("  Сборка ✓ (.open-next/worker.js + assets)");
 }
 
-// ---------- 4. WRANGLER DEPLOY ----------
 
-function wranglerDeploy() {
-  log("── DEPLOY: bunx wrangler deploy");
-  const r = spawnSync("bunx", ["wrangler", "deploy"], {
-    env: { ...process.env, CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT, WRANGLER_SEND_METRICS: "false" },
-    stdio: "inherit", timeout: 10 * 60_000
-  });
-  if (r.status !== 0) fail("wrangler deploy провалился (старый деплой жив — откат не нужен)");
-  log("  wrangler deploy ✓ (код + vars + ассеты + GATEWAY_SVC)");
+const GW = "d1-gateway";
+const release = JSON.parse(readFileSync("package.json","utf8")).version;
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+function requireOk(ok, message) { if (!ok) throw new Error(message); }
+async function api(name, suffix, init = {}) {
+  const r = await cf('/accounts/'+ACCOUNT+'/workers/scripts/'+name+'/'+suffix,
+    { ...init, signal: AbortSignal.timeout(30000) });
+  requireOk(r.json?.success, name+' '+suffix+' HTTP '+r.status);
+  return r.json.result;
 }
-
-// ---------- 5. REPAIR SECRETS ----------
-
-async function repairSecrets() {
-  log("── REPAIR: сверка секретов после deploy");
-  const s = await cf(`/accounts/${ACCOUNT}/workers/scripts/${WORKER}/settings`);
-  if (!s.json?.success) fail(`settings недоступны: HTTP ${s.status}`);
-  const bindings = s.json.result?.bindings || [];
-  const present = new Set(bindings.map(b => b.name));
-  log(`  Биндинги после deploy: ${bindings.length} шт`);
-
-  const missing = Object.keys(SECRET_SOURCES).filter(n => !present.has(n));
-  if (missing.length === 0) {
-    log("  Все секреты пережили deploy ✓ (мина v24 не сработала — наследование от активного деплоя)");
-    return { repaired: [], gatewayRotation: false, newGatewaySecret: null };
-  }
-  warn(`  СТЁРТЫ при deploy: ${missing.join(", ")} — восстановление через PUT /secrets`);
-
-  let gatewayRotation = false;
-  let newGatewaySecret = null;
-  const repaired = [];
-  for (const name of missing) {
-    let value = null;
-    if (name === "D1_GATEWAY_SECRET") {
-      newGatewaySecret = randomBytes(24).toString("hex");
-      value = newGatewaySecret;
-      gatewayRotation = true;
-      log("  D1_GATEWAY_SECRET: старое значение невосстановимо (живёт только на CF) → НОВОЕ + ротация шлюза");
-    } else if (name === "GITHUB_TOKEN" || name === "TURSO_AUTH_TOKEN") {
-      value = have(SECRET_SOURCES[name]) ? process.env[SECRET_SOURCES[name]] : `disabled-${name.toLowerCase()}-gha-era`;
-      log(`  ${name}: ${have(SECRET_SOURCES[name]) ? "значение из env" : "заглушка (канал мёртв по дизайну §12)"}`);
-    } else {
-      value = have(SECRET_SOURCES[name]) ? process.env[SECRET_SOURCES[name]] : null;
-      if (!value) { warn(`  ${name}: значение НЕ ПЕРЕДАНО — секрет не восстановлен (передайте ${SECRET_SOURCES[name]})`); continue; }
+async function live(name) {
+  const latest = (await api(name,'deployments')).deployments[0];
+  const id = latest?.versions?.find(v=>v.percentage===100)?.version_id;
+  requireOk(id, name+' has no single active version');
+  return id;
+}
+async function bindings(name,id) {
+  const list = (await api(name,'versions/'+id)).resources?.bindings;
+  requireOk(Array.isArray(list),name+' missing bindings metadata');
+  return list;
+}
+async function stage(name,config,old) {
+  const original = await bindings(name,old);
+  const tag = 'pair-'+randomBytes(8).toString('hex');
+  const r = spawnSync("bunx",["wrangler","versions","upload","--config",config,"--tag",tag],
+    {stdio:"inherit",timeout:420000,env:{...process.env,WRANGLER_SEND_METRICS:"false"}});
+  requireOk(r.status===0,name+' staging failed');
+  const versions = await api(name,'versions');
+  const items = versions.items ?? versions;
+  const id = items.find(v=>v.annotations?.['workers/tag']===tag)?.id;
+  requireOk(id && id!==old,name+' missing staged version');
+  const staged = await bindings(name,id);
+  const has = (key,type) => staged.some(b=>b.name===key && b.type===type);
+  for(const b of original) {
+    if (b.name && ['secret_text','d1','kv_namespace','service','plain_text'].includes(b.type))
+      requireOk(has(b.name,b.type),name+' missing binding '+b.name);
+    if (b.type==='d1'||b.type==='kv_namespace'||b.type==='service') {
+      const current=staged.find(v=>v.name===b.name);
+      for(const field of ['id','namespace_id','service','environment'])
+        if(b[field]) requireOk(current[field]===b[field],name+' changed resource '+b.name);
     }
-    const r = await cf(`/accounts/${ACCOUNT}/workers/scripts/${WORKER}/secrets`, {
-      method: "PUT",
-      body: JSON.stringify({ name, text: value, type: "secret_text" })
-    });
-    if (r.json?.success) { repaired.push(name); log(`  PUT /secrets ${name} ✓`); }
-    else warn(`  PUT /secrets ${name} FAILED: HTTP ${r.status} ${JSON.stringify((r.json.errors || []).map(e => e.message))}`);
   }
-  return { repaired, gatewayRotation, newGatewaySecret };
+  const required = name===GW ? ['GATEWAY_SECRET','GHA_GATEWAY_SECRET'] :
+    ['LOGIN_PASSWORD','SESSION_SECRET','API_KEY','INGEST_TOKEN','CRON_SECRET','ADMIN_TOKEN','D1_GATEWAY_SECRET','GITHUB_BACKUP_ENCRYPTION_KEY'];
+  for(const key of required) requireOk(has(key,'secret_text'),name+' missing '+key);
+  log(name+' staged '+id+' bindings OK');
+  return id;
 }
-
-// ---------- 6. GATEWAY ROTATION (main-канал GATEWAY_SECRET) ----------
-
-async function rotateGatewaySecret(newValue) {
-  log("── GATEWAY: ротация GATEWAY_SECRET (main-канал) на d1-gateway");
-  if (!newValue) fail("rotateGatewaySecret: пустое значение");
-
-  const r = spawnSync("bunx", ["esbuild", "cloudflare-worker/d1-gateway.js", "--bundle", "--format=esm", "--outfile=/tmp/gw-deploy-bundle.js"], { stdio: "pipe", timeout: 120_000 });
-  if (r.status !== 0) fail("esbuild бандл d1-gateway провалился: " + (r.stderr || "").toString().slice(0, 300));
-  const chk = spawnSync("node", ["--check", "/tmp/gw-deploy-bundle.js"], { stdio: "pipe" });
-  if (chk.status !== 0) fail("node --check бандла d1-gateway провалился");
-  const code = readFileSync("/tmp/gw-deploy-bundle.js", "utf8");
-  log(`  Бандл шлюза: ${(code.length / 1024).toFixed(0)} КБ, node --check ✓`);
-
-  const base = JSON.parse(readFileSync("ops/deploy/gateway-put-metadata.json", "utf8"));
-  const bindings = [
-    ...(base.bindings || []).filter(b => b.name !== "GATEWAY_SECRET"),
-    { type: "secret_text", name: "GATEWAY_SECRET", text: newValue }
-  ];
-  const metadata = {
-    main_module: "d1-gateway.js",
-    compatibility_date: base.compatibility_date,
-    keep_secrets: true,
-    bindings
-  };
-  const fd = new FormData();
-  fd.append("metadata", JSON.stringify(metadata));
-  fd.append("d1-gateway.js", new Blob([code], { type: "application/javascript+module" }), "d1-gateway.js");
-
-  const put = await cf(`/accounts/${ACCOUNT}/workers/scripts/d1-gateway`, { method: "PUT", body: fd });
-  if (!put.json?.success) fail(`PUT d1-gateway провалился: HTTP ${put.status} ${JSON.stringify(put.json.errors || [])}`);
-  log("  PUT d1-gateway ✓ (keep_secrets=true — остальные секреты шлюза не тронуты)");
-
-  const h = await fetch(`${GATEWAY}/health`, { signal: AbortSignal.timeout(20_000) }).then(r => r.json()).catch(() => null);
-  log(`  Шлюз /health: ${JSON.stringify(h)}`);
-  if (!h?.ok) warn("Шлюз не ответил ok после ротации — проверьте /health вручную");
+async function switchTo(name,id) {
+  await api(name,'deployments',{method:'POST',body:JSON.stringify({versions:[{version_id:id,percentage:100}]})});
+  log(name+' deployed '+id);
 }
-
+async function healthy(name) {
+  const resp=await fetch((name===GW?GATEWAY:SITE)+'/health',{signal:AbortSignal.timeout(12000),cache:'no-store'});
+  const data=await resp.json();
+  return resp.ok && data.version===release && (name===GW ? data.ok && data.db==='bound' : data.db==='ok');
+}
+async function pairedRelease() {
+  const names=[GW,WORKER];
+  const old=await Promise.all(names.map(live));
+  log('Rollback versions '+names.map((n,i)=>n+'='+old[i]).join(' '));
+  const ids=[await stage(GW,'cloudflare-worker/wrangler.toml',old[0])];
+  build();
+  ids.push(await stage(WORKER,'wrangler.jsonc',old[1]));
+  for(const [i,n] of names.entries()) requireOk(await live(n)===old[i],n+' changed concurrently');
+  try {
+    const switched=await Promise.allSettled(names.map((n,i)=>switchTo(n,ids[i])));
+    requireOk(switched.every(r=>r.status==='fulfilled'),'Incomplete switch');
+    for(let i=0;i<10;i++) {
+      await pause(5000);
+      if((await Promise.all(names.map(n=>healthy(n).catch(()=>false)))).every(Boolean)) {
+        for(const [j,n] of names.entries()) requireOk(await live(n)===ids[j],n+' version mismatch');
+        requireOk((await verify())===0,'Functional check failed');
+        log('Both Workers healthy '+release);
+        return;
+      }
+    }
+    throw new Error('Version or database health check failed');
+  } catch(e) {
+    await pause(3000);
+    const results=await Promise.allSettled(names.map(async(n,i)=>{
+      const current=await live(n);
+      if(current===ids[i]) await switchTo(n,old[i]);
+      requireOk(await live(n)===old[i],n+' rollback not confirmed');
+    }));
+    log(results.every(r=>r.status==='fulfilled')?'Rollback verified':'Manual rollback check required');
+    throw e;
+  }
+}
 // ---------- 7. VERIFY ----------
 
 async function verify() {
@@ -343,17 +308,7 @@ switch (cmd) {
     if (!TOKEN) fail("CLOUDFLARE_API_TOKEN не задан — задайте репо-секрет CLOUDFLARE_API_TOKEN (шаблон «Edit Cloudflare Workers») и перезапустите");
     if (!(await parity())) fail("ПАРИТЕТ НАРУШЕН — деплой заблокирован");
     await cfSnapshot();
-    build();
-    wranglerDeploy();
-    const { repaired, gatewayRotation, newGatewaySecret } = await repairSecrets();
-    if (gatewayRotation) await rotateGatewaySecret(newGatewaySecret);
-    const warns = await verify();
-    log("");
-    log("══ ИТОГ ДЕПЛОЯ ══");
-    if (repaired.length) log(`Восстановлено секретов: ${repaired.join(", ")}`);
-    if (gatewayRotation) log("Ротация main-канала GATEWAY_SECRET: выполнена (шлюз + приложение синхронны)");
-    log("Откат: node scripts/deploy-telemat-web.mjs rollback <version_id из снапшота выше>");
-    process.exit(warns > 0 ? 2 : 0);
+    await pairedRelease();
     break;
   }
   case "verify": {

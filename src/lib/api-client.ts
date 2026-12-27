@@ -346,6 +346,7 @@ export interface TripFragment {
 }
 
 export interface TripStats {
+  drivingAssessment?: import("./driving-assessment").DrivingAssessment;
   tripId: string;
   pointCount: number;
   distance: number;

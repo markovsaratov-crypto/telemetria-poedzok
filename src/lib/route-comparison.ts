@@ -19,7 +19,8 @@ import {
   type RouteTrendResult,
   type HotspotSegment,
 } from "./metrics-methodology";
-import { haversineM } from "./geo";
+import { haversineM, plausibleIntervalM } from "./geo";
+import { normalizeSessionSpeeds } from "./kpi";
 // v2.38.2 (ревью F68): местные час/день недели (TELEMAT_TIMEZONE) для бакетов
 // §10.3/§10.4 — хелпер живёт в route-cache.ts (общий с ToD-бакетом кэша §13.4,
 // лёгкий env-only импорт без db-цепочки).
@@ -57,6 +58,11 @@ export interface RouteGroupInfo {
 }
 
 const RELIABILITY_FLOOR = 0.6; // §10.1: в агрегат входят только сессии с SessionReliability ≥ 0.6
+
+function eligibleForComparison(s: GroupSession): boolean {
+  return s.reliability != null && Number.isFinite(s.reliability) && s.reliability >= RELIABILITY_FLOOR &&
+    s.hasActiveTrip && Number.isFinite(s.activeDuration) && s.activeDuration > 0;
+}
 
 // ——— v2.38.1 (ревью F19): константы чанков/лимитов ———
 // IN-списки D1 ≤100 параметров → чанки по 90 (запас); точки — мелкими чанками
@@ -184,7 +190,7 @@ export async function loadGroupSessions(
   for (const row of sessRes.rows) {
     const s = row as unknown as Record<string, unknown>;
     const sessionId = String(s.id);
-    const points: MethodologyPoint[] = pointsBySession.get(sessionId) ?? [];
+    const points: MethodologyPoint[] = normalizeSessionSpeeds(pointsBySession.get(sessionId) ?? []);
     if (points.length < 2) continue;
 
     const motion = computeMovingTime(points);
@@ -194,8 +200,10 @@ export async function loadGroupSessions(
     // Дистанция по активной части
     let distanceM = 0;
     for (let i = 1; i < points.length; i++) {
-      if (points[i].timestamp < active.activeStartTime || points[i - 1].timestamp > active.activeEndTime) continue;
-      distanceM += haversineM(points[i - 1].lat, points[i - 1].lon, points[i].lat, points[i].lon);
+      const prev = points[i - 1];
+      const current = points[i];
+      if (!active.legs.some((leg) => prev.timestamp >= leg.startTime && current.timestamp <= leg.endTime)) continue;
+      distanceM += plausibleIntervalM(prev.lat, prev.lon, current.lat, current.lon, (current.timestamp - prev.timestamp) / 1000);
     }
 
     // SessionReliability §11.6 (полный расчёт, синхронный)
@@ -230,8 +238,8 @@ export interface DurationStats {
 }
 
 export function routeDurationStats(sessions: GroupSession[]): DurationStats {
-  const eligible = sessions.filter((s) => s.reliability == null || s.reliability >= RELIABILITY_FLOOR);
-  const pool = eligible.length > 0 ? eligible : sessions; // если все ненадёжны — показываем все с пометкой
+  const eligible = sessions.filter(eligibleForComparison);
+  const pool = eligible; // Unreliable observations remain visible individually, never silently promoted.
   const durations = pool.map((s) => s.activeDuration);
   if (durations.length === 0) {
     return { avg: null, best: null, worst: null, stdDev: null, eligibleCount: 0, totalCount: sessions.length };
@@ -273,7 +281,7 @@ const BUCKET_LABELS = ["0–3", "3–6", "6–9", "9–12", "12–15", "15–18"
 
 export function routeTrafficPattern(sessions: GroupSession[]): TrafficBucket[] {
   const buckets: { durations: number[] }[] = Array.from({ length: 8 }, () => ({ durations: [] }));
-  for (const s of sessions) {
+  for (const s of sessions.filter(eligibleForComparison)) {
     // v2.38.2 (ревью F68): бакеты — по МЕСТНОМУ времени (TELEMAT_TIMEZONE,
     // дефолт Europe/Saratov — гражданские «утренний пик 6–9» и т.д.). Прежнее
     // new Date(...).getHours() брало СЕРВЕРНЫЙ пояс: на UTC-хостинге (Render)
@@ -304,7 +312,7 @@ const DOW_LABELS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
 
 export function routeDayOfWeekPattern(sessions: GroupSession[]): DowBucket[] {
   const buckets: { durations: number[] }[] = Array.from({ length: 7 }, () => ({ durations: [] }));
-  for (const s of sessions) {
+  for (const s of sessions.filter(eligibleForComparison)) {
     // v2.38.2 (ревью F68): день недели — тоже местный (раньше getDay() серверного
     // пояса: поездка 00:30 МСК попадала в «воскресенье» вместо «понедельника»);
     // localDow уже возвращает 0=пн..6=вс — маппинг ниже не нужен.
@@ -321,7 +329,7 @@ export function routeDayOfWeekPattern(sessions: GroupSession[]): DowBucket[] {
 // === §10.5: RouteTrend (Theil-Sen) — переиспользует реализацию metrics-methodology ===
 export function routeTrend(sessions: GroupSession[]): RouteTrendResult {
   return computeRouteTrendTheilSen(
-    sessions.map((s) => ({ date: new Date(s.activeStartTime), activeDurationSec: s.activeDuration }))
+    sessions.filter(eligibleForComparison).map((s) => ({ date: new Date(s.activeStartTime), activeDurationSec: s.activeDuration }))
   );
 }
 

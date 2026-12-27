@@ -382,6 +382,9 @@ export function computeSessionStats(
   // во внутреннем объекте методологии — пустой в копии для ответа.
   const methodologyForPayload: MethodologyMetrics = {
     ...methodology,
+    ecoScore: (methodology.sessionReliability.value ?? 0) >= 0.6
+      ? methodology.ecoScore
+      : { ...methodology.ecoScore, value: null, rating: "insufficient_data" },
     motion: { ...methodology.motion, states: [] },
   };
 

@@ -37,6 +37,7 @@ export interface BatchPointRow {
 export interface BatchSessionData {
   id: string;
   deviceId: string;
+  userId?: string | null;
   startTime: string;
   endTime: string | null;
   deleted: boolean;
@@ -97,7 +98,7 @@ export async function loadSessionsForBatch(
   const sc = scope ? sessionScopeSql(scope) : { clause: "", args: [] as unknown[] };
   const metaPh = ids.map(() => "?").join(", ");
   const metaRes = await libsql.execute({
-    sql: `SELECT id, deviceId, startTime, endTime, deletedAt, routeHash, topologyHash, pointCount
+    sql: `SELECT id, userId, deviceId, startTime, endTime, deletedAt, routeHash, topologyHash, pointCount
           FROM Session WHERE id IN (${metaPh})${sc.clause}`,
     args: [...ids, ...sc.args] as never[],
   });
@@ -107,6 +108,7 @@ export async function loadSessionsForBatch(
     out.set(id, {
       id,
       deviceId: String(row.deviceId ?? ""),
+      userId: row.userId == null ? null : String(row.userId),
       startTime: String(row.startTime),
       endTime: row.endTime == null ? null : String(row.endTime),
       deleted: row.deletedAt != null,

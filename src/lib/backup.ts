@@ -1,3 +1,4 @@
+import { validateBackupDump } from "./restore-core";
 // src/lib/backup.ts — логический дамп БД (BackupJob), верификация checksum (§9.8)
 import { db, libsql, D1_PARAM_BUDGET } from "./db";
 import { env } from "./env";
@@ -74,7 +75,7 @@ async function dumpChildRows(table: string, sessionIds: string[], includeNullSes
         sql: `SELECT * FROM ${table} WHERE ${whereSql} AND id > ? ORDER BY id ASC LIMIT ?`,
         args: [...args, lastId, CHILD_PAGE_ROWS] as never[],
       });
-      out.push(...res.rows);
+      for (const row of res.rows) out.push(row);
       if (res.rows.length < CHILD_PAGE_ROWS) break;
       lastId = String((res.rows[res.rows.length - 1] as Record<string, unknown>).id);
     }
@@ -171,24 +172,29 @@ export async function runBackup(actorId?: string): Promise<BackupResult> {
       for (const p of gpsRows) {
         if (liveSessionIds.has(String(p.sessionId))) livePoints++;
       }
-      const drift = Math.abs(sumPointCount - livePoints);
-      const driftTolerance = Math.max(10, Math.ceil(livePoints * 0.001));
-      if (drift > driftTolerance) {
-        throw new Error(
-          `Backup consistency check failed: Σ pointCount активных сессий (${sumPointCount}) != точек в дампе (${livePoints}), дрейф ${drift} > допуска ${driftTolerance} — дамп не является снапшотом (гонка с инжестом/retention), повторите бэкап`
-        );
+      // Detect concurrent mutation using per-session metadata, not an aggregate
+      // tolerance that can hide lost points or cancel errors across sessions.
+      const after = await libsql.execute("SELECT id, pointCount, updatedAt, purgedAt FROM Session");
+      const afterById = new Map((after.rows as Record<string, unknown>[]).map((row) => [String(row.id), row]));
+      const actualCounts = new Map<string, number>();
+      for (const point of gpsRows) {
+        const id = String(point.sessionId);
+        actualCounts.set(id, (actualCounts.get(id) ?? 0) + 1);
       }
-      if (drift > 0) {
-        logger.warn(
-          `consistency drift tolerated: Δ${drift} points (known purged-session drift)`,
-          {
-            sumPointCount,
-            livePoints,
-            drift,
-            tolerance: driftTolerance,
-            snapshotStartedAt,
-          }
-        );
+      for (const row of sessionRes.rows as Record<string, unknown>[]) {
+        const current = afterById.get(String(row.id));
+        if (!current || Number(current.pointCount) !== Number(row.pointCount) ||
+            String(current.updatedAt) !== String(row.updatedAt) || String(current.purgedAt) !== String(row.purgedAt)) {
+          throw new Error("Backup source changed during point capture; retry required");
+        }
+      }
+      if (sumPointCount !== livePoints) {
+        logger.warn("backup: stable counter drift; dump counters rebuilt from captured points", { sumPointCount, livePoints });
+      }
+      // Repair only the copy, never production counters. The restored counters
+      // must describe the rows actually present in this backup.
+      for (const row of sessionRes.rows as Record<string, unknown>[]) {
+        row.pointCount = actualCounts.get(String(row.id)) ?? 0;
       }
       return { snapshotStartedAt, sessionRes, sessionIds, gpsRows };
     };
@@ -288,6 +294,7 @@ export async function runBackup(actorId?: string): Promise<BackupResult> {
       users: (await libsql.execute("SELECT id, email, role, createdAt, updatedAt FROM User")).rows,
     };
     tableCounts.User = dump.users.length;
+    validateBackupDump(dump);
 
     // BigInt-safe serialization: GpsPoint.timestamp is BigInt, JSON.stringify падает
     // Заменяем BigInt на строковое представление

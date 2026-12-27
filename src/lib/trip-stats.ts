@@ -1,3 +1,4 @@
+import { assessDriving, type DrivingAssessment } from "./driving-assessment";
 // src/lib/trip-stats.ts — v2.26.0 (ТЗ «Поездка не рвётся», §8/§9).
 //
 // Конвейер метрик ПОЕЗДКИ = переиспользование session-stats.ts БЕЗ копипаста
@@ -179,7 +180,7 @@ export async function loadTripPoints(sessionIds: string[]): Promise<MethodologyP
  * геометрии) шанса на пересчёт — честные соседи по склейке разбавляли медиану,
  * хвост становился idle, дистанция/activeDuration поездки занижались относительно
  * канона (инвариант «инкрементальное вливание ≡ полный пересчёт» нарушался). */
-export async function loadTripPointsBySession(sessionIds: string[]): Promise<MethodologyPoint[][]> {
+export async function loadTripPointsBySession(sessionIds: string[], owner?: { userId: string | null; deviceId: string }): Promise<MethodologyPoint[][]> {
   if (sessionIds.length === 0) return [];
   const CHUNK = 8;
   const chunks: string[][] = [];
@@ -189,8 +190,8 @@ export async function loadTripPointsBySession(sessionIds: string[]): Promise<Met
       const ph = chunk.map(() => "?").join(", ");
       return libsql.execute({
         sql: `SELECT sessionId, lat, lon, speed, altitude, accuracy, bearing, timestamp
-              FROM GpsPoint WHERE sessionId IN (${ph}) ORDER BY timestamp ASC`,
-        args: chunk,
+              FROM GpsPoint WHERE sessionId IN (${ph})${owner ? " AND sessionId IN (SELECT id FROM Session WHERE userId IS ? AND deviceId = ? AND deletedAt IS NULL)" : ""} ORDER BY timestamp ASC`,
+        args: owner ? [...chunk, owner.userId, owner.deviceId] : chunk,
       });
     })
   );
@@ -220,6 +221,7 @@ export async function loadTripPointsBySession(sessionIds: string[]): Promise<Met
 }
 
 export interface TripStatsPayload {
+  drivingAssessment: DrivingAssessment;
   tripId: string;
   pointCount: number;
   distance: number;
@@ -287,7 +289,7 @@ export async function computeTripStats(
   trip: TripRow,
   baselines?: EcoScoreBaselines
 ): Promise<TripStatsPayload | null> {
-  const eco = baselines ?? (await getCorpusEcoBaselines());
+  const eco = baselines ?? (await getCorpusEcoBaselines(trip.userId));
   const bk = baselinesKey(eco);
 
   // ——— Быстрый путь: состав/окно/инвалидации и базлайны не менялись ———
@@ -300,7 +302,7 @@ export async function computeTripStats(
   }
   inc("trip_stats_cache_miss_total", "Trip stats recomputed (fingerprint/baselines changed or cold)", 1);
 
-  const pointGroups = await loadTripPointsBySession(trip.sessionIds);
+  const pointGroups = await loadTripPointsBySession(trip.sessionIds, { userId: trip.userId, deviceId: trip.deviceId });
   if (pointGroups.length === 0 || pointGroups.every((g) => g.length === 0)) {
     // v3.3 (CR-J, ревью J-a-8): поездка БЕЗ точек (состав удалён/мягко удалён)
     // — мусорная строка: ретирим её (deletedAt — обратимо, семантика движка
@@ -315,9 +317,9 @@ export async function computeTripStats(
   const allPoints: MethodologyPoint[] = [];
   for (const g of pointGroups) {
     if (g.length >= 2) {
-      allPoints.push(...normalizeSessionSpeeds(g));
+      for (const point of normalizeSessionSpeeds(g)) allPoints.push(point);
     } else {
-      allPoints.push(...g);
+      for (const point of g) allPoints.push(point);
     }
   }
   allPoints.sort((a, b) => a.timestamp - b.timestamp);
@@ -507,6 +509,16 @@ function assembleTripStatsPayload(
 ): TripStatsPayload {
   const p = core.p;
   return {
+    drivingAssessment: assessDriving({
+      reliability: p.methodology.sessionReliability.value,
+      smoothness: p.methodology.ecoScore.value,
+      actualSec: core.actualDurationSec,
+      expectedSec: route.trafficDurationSec,
+      trafficFetched: route.trafficFetched,
+      comparable: route.planComparable ?? null,
+      actualDistanceM: core.activeDistanceM,
+      planDistanceM: route.planDistanceM,
+    }),
     tripId: trip.id,
     pointCount: p.pointCount,
     distance: p.distance,

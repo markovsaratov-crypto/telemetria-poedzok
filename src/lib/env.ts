@@ -1,3 +1,4 @@
+import { TRIP_SPLIT_SECONDS } from "../../cloudflare-worker/data-contracts.js";
 // src/lib/env.ts — централизованный доступ к env (§11). Lenient validation with defaults.
 import { z } from "zod";
 import pkg from "../../package.json";
@@ -87,7 +88,7 @@ const schema = z.object({
   // пробки (< порога) остаются внутри поездки, как требует §4.11.
   // v2.26.0 (ТЗ «Поездка не рвётся», §4): deprecated-алиас TRIP_SPLIT_SEC —
   // инвариант равенства проверяется при старте (assertTripInvariants).
-  ACTIVE_TRIP_STOP_SPLIT_SEC: z.coerce.number().positive().default(900),
+  ACTIVE_TRIP_STOP_SPLIT_SEC: z.coerce.number().positive().default(TRIP_SPLIT_SECONDS),
   // v2.25.0 (П.3): leg короче порога — джиттер-всплеск на парковке (GPS-дрейф
   // дал «движение» 12–30 сек), не поездка. Такие legs отбрасываются в паузы.
   ACTIVE_TRIP_MIN_LEG_SEC: z.coerce.number().positive().default(60),
@@ -105,7 +106,7 @@ const schema = z.object({
   // стоянка ≥ порога = новая поездка. Дефолт 900 с == ACTIVE_TRIP_STOP_SPLIT_SEC
   // (инвариант assertTripInvariants) — единая семантика «остановка ≥ 15 минут =
   // новая поездка» независимо от того, молчал логгер или писал парковочный дрейф.
-  TRIP_SPLIT_SEC: z.coerce.number().positive().default(900),
+  TRIP_SPLIT_SEC: z.coerce.number().positive().default(TRIP_SPLIT_SECONDS),
   // v2.26.0 (ТЗ §12): тишина пуша = граница ЗАПИСИ (транспортный уровень; вынесен
   // из хардкода 60_000 в инжест-роуте). Быстрая финализация записей сохраняется.
   SESSION_GAP_MS: z.coerce.number().int().positive().default(60000),

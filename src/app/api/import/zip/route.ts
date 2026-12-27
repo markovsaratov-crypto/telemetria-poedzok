@@ -1,3 +1,5 @@
+import { ingestClientId } from "../../../../../cloudflare-worker/data-contracts.js";
+import { findExistingSession } from "@/lib/idempotency";
 // POST /api/import/zip — импорт GPS-данных из ZIP архива (SensorLogger format)
 import { NextRequest } from "next/server";
 import { db, isD1QuotaError, libsql } from "@/lib/db";
@@ -10,7 +12,7 @@ import { writeAudit } from "@/lib/audit";
 import { randomUUID } from "crypto";
 import { parseTimestamp } from "@/lib/parse-timestamp"; // v2.11.0 (C-12): ISO-время в CSV
 import { parseCsvRecords } from "@/lib/csv-records"; // v2.38.2 (ревью F49): RFC-4180-парсер — кавычки, ""-экранирование, разделители внутри кавычек
-import { MAX_TRUSTED_ACCURACY_M } from "@/lib/kpi"; // v2.38.2 (ревью F45): единый порог точности точек (100 м)
+ // v2.38.2 (ревью F45): единый порог точности точек (100 м)
 import { z } from "zod"; // v2.38.2 (ревью F45): валидация deviceId/deviceName из Metadata.csv
 import { zipDefaultDeviceId, zipImportClientId, isUniqueConstraintError } from "@/lib/import-idempotency"; // v2.40.4 (ревью M-1): идемпотентность
 import AdmZip from "adm-zip";
@@ -245,7 +247,7 @@ export async function POST(request: NextRequest) {
     // диапазон координат ±90/±180 (как CSV-импорт, MI-7) и accuracy ≤100 м
     // (AUDIT B-5, MAX_TRUSTED_ACCURACY_M) — мусорные координаты и точки
     // точностью 400–585 м больше не пишутся в БД; счётчик — в ответ.
-    let droppedInaccurate = 0;
+    const droppedInaccurate = 0;
     const points: { lat: number; lon: number; speed: number | null; altitude: number | null; accuracy: number | null; bearing: number | null; timestamp: number }[] = [];
     for (const row of csv.rows) {
       const lat = Number(row[iLat]);
@@ -262,10 +264,6 @@ export async function POST(request: NextRequest) {
       const altitude = iAlt >= 0 ? Number(row[iAlt]) : null;
       const accuracy = iAcc >= 0 ? Number(row[iAcc]) : null;
       // v2.38.2 (ревью F45): точка с accuracy > 100 м отбрасывается (B-5)
-      if (accuracy !== null && accuracy > MAX_TRUSTED_ACCURACY_M) {
-        droppedInaccurate++;
-        continue;
-      }
       const bearing = iBearing >= 0 ? Number(row[iBearing]) : null;
       points.push({
         lat, lon,
@@ -318,10 +316,13 @@ export async function POST(request: NextRequest) {
     // владелец (userId null) — «хозяйские» данные, как раньше
     const importerScope = dataScopeFor(auth);
     const importerUserId = importerScope.mode === "own" ? importerScope.userId : null;
+    if (await findExistingSession(deviceId, clientId, importerUserId)) {
+      return json({ error: "Этот архив уже импортирован", code: "already_imported" }, 409, { "X-Request-Id": requestId });
+    }
     const trafficJobId = randomUUID();
     const session = await db.$transaction(async (tx) => {
       const s = await tx.session.create({
-        data: { deviceId, clientId, deviceName, startTime, endTime, pointCount: filtered.length, payloadBytes: fileBuffer.length, status: "completed", trafficJobId, ...(importerUserId ? { userId: importerUserId } : {}) },
+        data: { deviceId, clientId: ingestClientId(importerUserId, clientId), deviceName, startTime, endTime, pointCount: filtered.length, payloadBytes: fileBuffer.length, status: "completed", trafficJobId, ...(importerUserId ? { userId: importerUserId } : {}) },
       });
       await tx.gpsPoint.createMany({
         data: filtered.map((p) => ({

@@ -1,3 +1,4 @@
+import { ingestClientId } from "../../../../cloudflare-worker/data-contracts.js";
 // POST /api/ingest — приём GPS-данных (§4.1). Bearer INGEST_TOKEN.
 // Идемпотентность через (deviceId, clientId). p-limit(1) serialization для SQLite write lock.
 // v2.23.0: ЛИЧНЫЙ токен пользователя (User.apiKey) — сессии привязываются к userId.
@@ -13,7 +14,6 @@ import { recordIngestAttempt } from "@/lib/ingest-trace"; // DIAG-1: трасс�
 import { recordIngestOutcome } from "@/lib/alerts"; // P2-16: правило ingest_error_rate
 import { trackLatency } from "@/lib/latency"; // P2-16: api_latency_p95
 import { parseTimestamp } from "@/lib/parse-timestamp"; // v2.38.2 (ревью F39): единый парсер времени (с/мс/мкс/нс/ISO)
-import { MAX_TRUSTED_ACCURACY_M } from "@/lib/kpi"; // v2.38.2 (ревью F38): единый порог точности точек (100 м, AUDIT B-5)
 // v2.38.1 (ревью F11): extractBearer + resolveIngestToken — единая проверка инжест-токенов
 import { extractBearer, resolveIngestToken } from "@/lib/auth";
 // v2.39.0 (§A1.5): инкремент rollup-дня при создании сессии (sessions+1, points+N)
@@ -109,7 +109,7 @@ export async function POST(request: NextRequest) {
     // писались в БД) и accuracy-фильтра (B-5 — мусор 400–585 м портил метрики).
     const now = Date.now();
     let droppedTimestamp = 0; // непарсящееся/неправдоподобное (±24 ч) время
-    let droppedInaccurate = 0; // accuracy > 100 м (AUDIT B-5)
+    const droppedInaccurate = 0; // accuracy > 100 м (AUDIT B-5)
     const normalized: {
       lat: number; lon: number; speed: number | null; altitude: number | null;
       accuracy: number | null; bearing: number | null; timestampMs: number;
@@ -120,10 +120,6 @@ export async function POST(request: NextRequest) {
       const ts = parseTimestamp(String(p.timestamp));
       if (ts == null || Math.abs(now - ts) > TS_PLAUSIBILITY_MS) {
         droppedTimestamp++;
-        continue;
-      }
-      if (p.accuracy != null && p.accuracy > MAX_TRUSTED_ACCURACY_M) {
-        droppedInaccurate++;
         continue;
       }
       normalized.push({
@@ -156,7 +152,7 @@ export async function POST(request: NextRequest) {
           error: "All points rejected by input filters",
           dropped: { timestamp: droppedTimestamp, accuracy: droppedInaccurate },
           plausibilityWindowHours: TS_PLAUSIBILITY_MS / (60 * 60 * 1000),
-          maxAccuracyM: MAX_TRUSTED_ACCURACY_M,
+          maxAccuracyM: null, // low-accuracy observations are retained
         },
         400,
         { "X-Request-Id": requestId }
@@ -201,7 +197,7 @@ export async function POST(request: NextRequest) {
         const s = await tx.session.create({
           data: {
             deviceId,
-            clientId,
+            clientId: ingestClientId(ingestUserId, clientId),
             deviceName,
             startTime,
             endTime,
@@ -237,10 +233,9 @@ export async function POST(request: NextRequest) {
         return { session: s, job };
       });
     } catch (txErr) {
-      // race-фолбэк — БЕЗ скоупа: уникальный ключ (deviceId, clientId) глобален;
-      // коллизия пары разных владельцев маловероятна (clientId — UUID батча),
-      // но честный «duplicate» лучше 500-го
-      const raced = await findExistingSession(deviceId, clientId!);
+      // Retry lookup must retain ownership, including under a unique-key race.
+      // Another tenant's session ID is never a duplicate response for this caller.
+      const raced = await findExistingSession(deviceId, clientId!, ingestUserId);
       if (raced) {
         inc("ingest_duplicate_total", "Duplicate ingest (idempotency race)", 1);
         recordIngestOutcome(true);

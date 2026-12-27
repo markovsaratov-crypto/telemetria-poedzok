@@ -48,7 +48,7 @@ const eslintConfig = [...nextCoreWebVitals, ...nextTypescript, {
   // v2.40.0 (§B6): + артефакты OpenNext/wrangler-сборки (локальный eslint
   // сканировал 86k-строчные минифицированные бандлы .open-next и падал OOM;
   // на CI их нет — .gitignore)
-  ignores: ["node_modules/**", ".next/**", "out/**", "build/**", "next-env.d.ts", "examples/**", "skills", ".open-next/**", ".wrangler/**"]
+  ignores: ["node_modules/**", ".next/**", "out/**", "build/**", "next-env.d.ts", "examples/**", "skills", ".open-next/**", ".wrangler/**", "ops/patches/**", "ops/rollback/**"]
 }];
 
 export default eslintConfig;

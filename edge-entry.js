@@ -59,7 +59,7 @@ async function patchedFetch(input, init) {
   return origFetch(input, init);
 }
 
-export default {
+const edgeWorker = {
   async fetch(request, env, ctx) {
     if (env.GATEWAY_SVC && !globalThis.__GATEWAY_PATCHED__) {
       globalThis.__GATEWAY_SVC = env.GATEWAY_SVC;
@@ -69,3 +69,5 @@ export default {
     return openNextWorker.fetch(request, env, ctx);
   },
 };
+
+export default edgeWorker;

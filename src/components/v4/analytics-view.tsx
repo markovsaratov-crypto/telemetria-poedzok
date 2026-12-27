@@ -656,7 +656,7 @@ function KpiBlock({
         />
         <KpiCard
           label="Макс. скорость"
-          tip="Максимальная скорость | Самый высокий момент за поездку; ошибки GPS отфильтрованы | До 60 км/ч — норма · 60–100 — внимание · выше 100 — опасно"
+          tip="Максимальная скорость | Самый высокий момент за поездку; ошибки GPS отфильтрованы | До 60 км/ч — норма · 60–100 — внимание · выше 100 — очень резко"
           value={stats ? fmtNum(maxKmh, 1) : "—"}
           unit="км/ч"
           trend={["—", "neu"]}
@@ -806,20 +806,14 @@ function DrivingScoreBlock({
       ? "базовый"
       : rawBaselineVersion;
 
-  const ecoScore = React.useMemo(() => {
-    // 1. Canonical CAP value from methodology (corpus-calibrated baselines).
-    if (stats?.methodology?.ecoScore?.value != null) {
-      return Math.max(0, Math.min(100, Math.round(stats.methodology.ecoScore.value)));
-    }
-    // 2. Fallback: count-based formula from events.summary.
-    if (events?.summary) {
-      const raw = 100 - hb * 4 - ha * 2 - mn * 0.5;
-      return Math.max(0, Math.min(100, Math.round(raw)));
-    }
-    return 70;
-  }, [stats, events, hb, ha, mn]);
-
-  const z = ecoZone(ecoScore);
+  const qualityValue = stats?.methodology?.sessionReliability?.value;
+  const qualitySufficient = qualityValue != null && Number.isFinite(qualityValue) && qualityValue >= 0.6;
+  const canonicalScore = stats?.methodology?.ecoScore?.value;
+  const ecoScore = qualitySufficient && canonicalScore != null && Number.isFinite(canonicalScore)
+    ? Math.max(0, Math.min(100, Math.round(canonicalScore))) : null;
+  // Missing/low-confidence measurements must never turn into a fabricated
+  // count-based score or the old hardcoded "70".
+  const z = ecoScore == null ? { cls: "c-amber", band: "недостаточно достоверных данных" } : ecoZone(ecoScore);
 
   // v2.10.0 R6.1: canonical breakdown from stats.methodology.ecoScore.breakdown
   // (brakingPenalty / accelPenalty / jerkPenalty — already in 0..1 range from penalty formula).
@@ -865,7 +859,10 @@ function DrivingScoreBlock({
   // v2.25.0 (П.5): план не сопоставим с записью (покрытие < 50% дистанции) →
   // сравнение недоступно: «—» и «план не сопоставим», без «+558,7 мин/поездку».
   const planNotComparable = stats?.route?.planComparable === false;
-  const hasPlan = planDurationSec != null && planDurationSec > 0 && !planNotComparable;
+  const routeRatio = stats?.route?.planDistanceM != null && stats.distance > 0 ? stats.route.planDistanceM / stats.distance : NaN;
+  const hasPlan = qualitySufficient && stats?.route?.trafficFetched === true &&
+    Number.isFinite(routeRatio) && routeRatio >= 0.8 && routeRatio <= 1.25 &&
+    planDurationSec != null && planDurationSec > 0 && !planNotComparable;
   const planCoveragePct =
     stats?.route?.planCoverage != null ? Math.round(stats.route.planCoverage * 100) : null;
   const planTrips = aggregated && stats?.route?.planTripCount && stats.route.planTripCount > 0 ? stats.route.planTripCount : 1;
@@ -906,7 +903,7 @@ function DrivingScoreBlock({
     }
     return null;
   }, [hasPlan, stats, planDurationSec, actualDuration]);
-  const effBand = hasPlan
+  const effBand = !qualitySufficient ? "низкая достоверность" : stats?.route?.trafficFetched !== true ? "нет прогноза с трафиком" : hasPlan
     ? effPct != null
       ? `${effPct > 0 ? "+" : "−"}${fmtNum(Math.abs(effPct))}%`
       : "нет данных о плане"
@@ -930,27 +927,27 @@ function DrivingScoreBlock({
       </div>
       <div className="score-grid">
         {/* === Виджет 1: Плавность · EcoScore (v2.21.0: bullet chart; v2.34.0: значение
-            в % «52%», зона «агрессивно» разбита на две — «агрессивно · 40–59» и
-            «опасно · ниже 40», ТЗ владельца) === */}
+            в % «52%», зона «резко» разбита на две — «резко · 40–59» и
+            «очень резко · ниже 40», ТЗ владельца) === */}
         <BulletChart
           title="Плавность · EcoScore"
-          helpTip="Оценка плавности вождения: 0–100 | Балл снижается за резкие торможения (вес 45%), разгоны (30%) и рывки (25%) | Сравнение — с обычными поездками всех пользователей сервиса (медианный корпус) | Зоны: 80+ плавно · 60–79 умеренно · 40–59 агрессивно · ниже 40 опасно"
-          bigValue={`${ecoScore}%`}
+          helpTip="Оценка плавности вождения: 0–100 | Балл снижается за резкие торможения (вес 45%), разгоны (30%) и рывки (25%) | Сравнение — с пригодными поездками этого пользователя | Зоны: 80+ плавно · 60–79 умеренно · 40–59 резко · ниже 40 очень резко"
+          bigValue={ecoScore == null ? "—" : `${ecoScore}%`}
           bandText={z.band}
           bandCls={z.cls}
           min={0}
           max={100}
           ranges={[
-            { from: 0, to: 40, color: "var(--danger-dim)", label: "опасно · ниже 40" },
-            { from: 40, to: 60, color: "var(--red-dim)", label: "агрессивно · 40–59" },
+            { from: 0, to: 40, color: "var(--danger-dim)", label: "очень резко · ниже 40" },
+            { from: 40, to: 60, color: "var(--red-dim)", label: "резко · 40–59" },
             { from: 60, to: 80, color: "var(--amber-dim)", label: "умеренно · 60–79" },
             { from: 80, to: 100, color: "var(--plum-dim)", label: "плавно · 80+" },
           ]}
-          measure={{
+          measure={ecoScore == null ? null : {
             from: 0,
             to: ecoScore,
             color: z.cls === "c-plum" ? "var(--plum)" : z.cls === "c-amber" ? "var(--amber)" : "var(--red)",
-            tip: `EcoScore: ${ecoScore}% · цель 80% — от этой отметки езда считается плавной`,
+            tip: `EcoScore: ${ecoScore}% · ориентир плавности 80%`,
           }}
           target={{ value: 80, tip: "Цель: 80% — порог «плавной» езды" }}
           ticks={[
@@ -964,12 +961,12 @@ function DrivingScoreBlock({
           note={
             <>
               {/* v2.34.0 (ТЗ владельца, п.3-4): дословный текст — «до 45/30/25 %»
-                  (не «баллов») + пороги зон: «агрессивно = ниже 60% · опасно = ниже 40%»;
+                  (не «баллов») + пороги зон: «резко = ниже 60% · очень резко = ниже 40%»;
                   норма сравнения осталась в тултипе «?» заголовка */}
-              Штраф за каждый манёвр — до 45 / 30 / 25 % (торможения / разгоны / рывки). Полосы ниже показывают вклад каждого манёвра в оценку. Агрессивно = ниже 60% · опасно = ниже 40%.
+              Максимальный вклад категорий — 45 / 30 / 25 баллов (торможения / разгоны / рывки). Показатель описывает плавность, а не безопасность или расход топлива.
             </>
           }
-          rows={[
+          rows={ecoScore == null ? [] : [
             {
               label: "Торможения",
               tip: `Как энергично вы тормозите | Самый весомый вклад в оценку — 45%: резкое торможение опаснее всего (риск удара сзади) | Штраф: ${fmtPctRu(-brakingPenalty)}`,
@@ -1733,7 +1730,7 @@ function BehaviorBlock({
               <div className="ev hot">
                 <b>{fmtNumber(hb)}</b>
                 <span
-                  data-tip="Резкие торможения | Замедление сильнее 10 км/ч за секунду | 0 — норма · 1 — внимание · 2+ — опасно"
+                  data-tip="Резкие торможения | Замедление сильнее 10 км/ч за секунду | 0 — норма · 1 — внимание · 2+ — очень резко"
                 >
                   {/* v2.12.0 (D-9): «1 резкое торможение» вместо «1 резких торможения» */}
                   {pluralRu(hb, ["резкое торможение", "резких торможения", "резких торможений"])}
@@ -1766,13 +1763,13 @@ function BehaviorBlock({
               <Stat
                 value={`${accelPct}%`}
                 cls={accelPct > 60 ? "c-red" : accelPct > 20 ? "c-amber" : "c-plum"}
-                tip={`Резкость | Насколько энергичны разгоны и торможения | ${accelRMS > 0 ? `${fmtNum(accelRMS * 3.6)} км/ч за секунду · ${fmtNum(accelRMS / 9.81, 2)} g | ` : ""}До 20% — плавно · 20–40% — умеренно · 40–60% — рвано · выше 60% — агрессивно | 100% — уровень резкого события (0,28g)`}
+                tip={`Резкость | Насколько энергичны разгоны и торможения | ${accelRMS > 0 ? `${fmtNum(accelRMS * 3.6)} км/ч за секунду · ${fmtNum(accelRMS / 9.81, 2)} g | ` : ""}До 20% — плавно · 20–40% — умеренно · 40–60% — рвано · выше 60% — резко | 100% — уровень резкого события (0,28g)`}
                 label="Резкость"
               />
               <Stat
                 value={`${jerkPct}%`}
                 cls={jerkPct > 40 ? "c-red" : jerkPct > 10 ? "c-amber" : "c-plum"}
-                tip={`Дёрганость | Как быстро меняется ускорение — дёрганая ли езда | ${jerkRMS > 0 ? `${fmtNum(jerkRMS, 2)} м/с³ | ` : ""}До 10% — плавно · 10–40% — умеренно · выше 40% — агрессивно | 100% — рывок 5 м/с³`}
+                tip={`Дёрганость | Как быстро меняется ускорение — дёрганая ли езда | ${jerkRMS > 0 ? `${fmtNum(jerkRMS, 2)} м/с³ | ` : ""}До 10% — плавно · 10–40% — умеренно · выше 40% — резко | 100% — рывок 5 м/с³`}
                 label="Дёрганость"
               />
               <Stat
@@ -1803,7 +1800,7 @@ function BehaviorBlock({
               <Stat
                 value={fmtNumber(stats?.methodology?.uTurnCount ?? 0)}
                 cls="c-amber"
-                tip="Развороты | Поворот на 150–210° с пересечением встречной полосы | 0 — норма · 1 — внимание · 2+ — опасно"
+                tip="Развороты | Поворот на 150–210° с пересечением встречной полосы | 0 — норма · 1 — внимание · 2+ — очень резко"
                 label="Развороты"
               />
               <Stat

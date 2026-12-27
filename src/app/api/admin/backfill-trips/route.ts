@@ -42,17 +42,17 @@ export async function POST(request: NextRequest) {
 
     // Все устройства с живыми записями
     const devicesRes = await libsql.execute({
-      sql: `SELECT deviceId, COUNT(*) AS cnt FROM Session WHERE deletedAt IS NULL GROUP BY deviceId ORDER BY cnt DESC`,
+      sql: `SELECT deviceId, userId, COUNT(*) AS cnt FROM Session WHERE deletedAt IS NULL GROUP BY userId, deviceId ORDER BY cnt DESC`,
     });
-    const devices = (devicesRes.rows as Record<string, unknown>[]).map((r) => String(r.deviceId));
+    const devices = (devicesRes.rows as Record<string, unknown>[]).map((r) => ({ deviceId: String(r.deviceId), userId: r.userId == null ? null : String(r.userId) }));
 
     let created = 0;
     let updated = 0;
     let deleted = 0;
     let processed = 0;
-    for (const deviceId of devices) {
+    for (const { deviceId, userId } of devices) {
       // Полная история устройства (0 = с начала) — детерминированный recompute
-      const res = await recomputeTripsForDevice(deviceId, 0, { requestId });
+      const res = await recomputeTripsForDevice(deviceId, 0, { requestId, userId });
       created += res.created;
       updated += res.updated;
       deleted += res.deleted;

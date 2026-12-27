@@ -26,6 +26,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 # v3.3 (CR-J): не ронять идущий прогон main новым push (queue), в PR —
 # устаревшие прогоны отменять.
@@ -49,7 +50,7 @@ jobs:
       # vitest/prisma/esbuild) идёт под Node 22, node_modules от bun совместим.
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: 1.3.4
       - uses: actions/setup-node@v4
         with:
           node-version: 22

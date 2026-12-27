@@ -60,6 +60,7 @@ export const SESSION_CACHE_VERSION = 10; // v2.40.7 (N-3): фильтр GPS-те
 export interface SessionCacheMeta {
   id: string;
   deviceId: string;
+  userId?: string | null;
   startTime: string;
   endTime: string | null;
   deleted: boolean;
@@ -95,7 +96,7 @@ export async function loadSessionMetasWithCache(
   if (ids.length === 0) return out;
 
   const cols = [
-    "id", "deviceId", "startTime", "endTime", "deletedAt",
+    "id", "userId", "deviceId", "startTime", "endTime", "deletedAt",
     "routeHash", "topologyHash", "pointCount", "cachePointCount", "cacheVersion",
   ];
   if (opts.stats) cols.push("statsCache");
@@ -113,6 +114,7 @@ export async function loadSessionMetasWithCache(
     out.set(id, {
       id,
       deviceId: String(row.deviceId ?? ""),
+      userId: row.userId == null ? null : String(row.userId),
       startTime: String(row.startTime),
       endTime: row.endTime == null ? null : String(row.endTime),
       deleted: row.deletedAt != null,
@@ -395,7 +397,7 @@ export async function warmSessionCache(sessionId: string): Promise<void> {
   const entry = data.get(sessionId);
   if (!entry || entry.deleted || entry.points.length === 0) return;
 
-  const eco = await getCorpusEcoBaselines();
+  const eco = await getCorpusEcoBaselines(entry.userId ?? null);
   const statsResult: SessionStatsResult = computeSessionStats(
     {
       id: entry.id,

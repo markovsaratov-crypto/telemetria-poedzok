@@ -51,7 +51,7 @@ const ALLOWED_COLUMNS: Record<string, ReadonlyArray<string>> = {
   _AlertState: ["key", "value", "updatedAt"],
   Route: ["id", "userId", "name", "description", "startLat", "startLon", "endLat", "endLon", "createdAt", "updatedAt"],
   RouteCache: ["id", "hash", "result", "todBucket", "routeId", "expiresAt", "createdAt"],
-  TrafficJob: ["id", "sessionId", "status", "attempts", "priority", "scheduledFor", "lockedBy", "lockedAt", "result", "error", "createdAt", "updatedAt"],
+  TrafficJob: ["id", "sessionId", "tripId", "status", "attempts", "priority", "scheduledFor", "lockedBy", "lockedAt", "result", "error", "createdAt", "updatedAt"],
   AuditLog: ["id", "userId", "action", "targetId", "targetType", "actorType", "actorId", "metadata", "sessionId", "createdAt"],
   ExportJob: ["id", "sessionId", "format", "status", "fileUrl", "fileSize", "expiresAt", "attempts", "lockedBy", "createdAt", "completedAt", "error"],
   BackupJob: ["id", "status", "type", "filePath", "fileSize", "checksum", "attempts", "lockedBy", "createdAt", "completedAt", "error"],
@@ -61,12 +61,12 @@ const ALLOWED_COLUMNS: Record<string, ReadonlyArray<string>> = {
 // FK-safe delete order: children first, then parents.
 const DELETE_ORDER: ReadonlyArray<(typeof TABLES)[number]> = [
   "GpsPoint",
-  "Trip",
   "IngestMessage",
   "_AlertState",
   "AuditLog",
   "ExportJob",
   "TrafficJob",
+  "Trip",
   "RouteCache",
   "Session",
   "Route",
@@ -125,6 +125,61 @@ export interface RestoreBuildResult {
   unknownTables: string[];
 }
 
+/** Fail before the first destructive statement, including valid JSON which
+ * is not a backup. A checksum alone cannot establish the shape of a dump. */
+export function validateBackupDump(value: unknown): asserts value is BackupDump {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid backup object");
+  const dump = value as Record<string, unknown>;
+  if (typeof dump.version !== "string" || !dump.version || typeof dump.timestamp !== "string" || !Number.isFinite(Date.parse(dump.timestamp))) {
+    throw new Error("Invalid backup metadata");
+  }
+  for (const table of TABLES) {
+    if (dump[table] === undefined && table !== "Session" && table !== "GpsPoint") continue;
+    if (!Array.isArray(dump[table])) throw new Error(`Invalid backup table: ${table}`);
+    for (const row of dump[table] as unknown[]) {
+      if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error(`Invalid backup row: ${table}`);
+    }
+  }
+  const sessions = new Map<string, Record<string, unknown>>();
+  for (const row of dump.Session as Record<string, unknown>[]) {
+    if (typeof row.id !== "string" || !row.id || sessions.has(row.id)) throw new Error("Invalid/duplicate Session id");
+    sessions.set(row.id, row);
+  }
+  const pointIds = new Set<string>();
+  for (const row of dump.GpsPoint as Record<string, unknown>[]) {
+    if (typeof row.id !== "string" || !row.id || pointIds.has(row.id)) throw new Error("Invalid/duplicate GpsPoint id");
+    pointIds.add(row.id);
+    if (!sessions.has(String(row.sessionId))) throw new Error("GpsPoint references a missing Session");
+    const timestamp = reviveBigInt(row.timestamp);
+    if ((typeof timestamp !== "number" && typeof timestamp !== "bigint") || !Number.isSafeInteger(Number(timestamp)) || Number(timestamp) <= 0) {
+      throw new Error("Invalid GpsPoint timestamp");
+    }
+  }
+  for (const row of (dump.Trip ?? []) as Record<string, unknown>[]) {
+    let ids: unknown;
+    try { ids = JSON.parse(String(row.sessionIds)); } catch { throw new Error("Invalid Trip sessionIds"); }
+    if (!Array.isArray(ids)) throw new Error("Invalid Trip sessionIds");
+    for (const id of ids) {
+      const session = sessions.get(String(id));
+      if (!session || (session.userId ?? null) !== (row.userId ?? null) || session.deviceId !== row.deviceId) {
+        throw new Error("Trip contains a missing or foreign Session");
+      }
+    }
+  }
+}
+
+/** Accounts are deliberately absent from the restore's destructive phase.
+ * Require existing identities instead of failing halfway through FK inserts. */
+export function referencedBackupUserIds(dump: BackupDump): string[] {
+  const ids = new Set<string>();
+  for (const table of ["Session", "Trip", "Route"]) {
+    for (const row of (dump[table] ?? []) as Record<string, unknown>[]) {
+      if (row.userId != null) ids.add(String(row.userId));
+    }
+  }
+  return [...ids];
+}
+
 /**
  * Собирает statements атомарного restore-батча: DELETE всех таблиц в FK-safe
  * порядке (текущая BackupJob-строка `backupId` сохраняется для провенанса) +
@@ -141,6 +196,7 @@ export interface RestoreBuildResult {
  * (детерминирован); Map-группы — в порядке первого появления сигнатуры.
  */
 export function buildRestoreStatements(dump: BackupDump, backupId: string): RestoreBuildResult {
+  validateBackupDump(dump);
   const stmts: RestoreStatement[] = [];
   const tablesCount: Record<string, number> = {};
 

@@ -145,6 +145,21 @@ async function loadPointsChunked(sessionIds: string[]): Promise<RawPointRow[]> {
  */
 export function computeTripsFromPoints(points: RawPointRow[], sessions: SessionRow[]): ComputedTrip[] {
   if (points.length === 0) return [];
+  // Device names are client supplied and are not globally unique. Never let
+  // the motion state machine combine streams belonging to different tenants.
+  const partitions = new Map<string, SessionRow[]>();
+  for (const session of sessions) {
+    const key = JSON.stringify([session.userId, session.deviceId]);
+    const group = partitions.get(key) ?? [];
+    group.push(session);
+    partitions.set(key, group);
+  }
+  if (partitions.size > 1) {
+    return [...partitions.values()].flatMap((group) => {
+      const ids = new Set(group.map((session) => session.id));
+      return computeTripsFromPoints(points.filter((point) => ids.has(point.sessionId)), group);
+    }).sort((a, b) => a.startTime - b.startTime);
+  }
   // Точки по записям (ряд уже asc по timestamp — сортирует вызывающий) — нужно
   // ДО state machine: нормализация посессионно (ниже).
   const ptsBySession = new Map<string, RawPointRow[]>();
@@ -178,9 +193,9 @@ export function computeTripsFromPoints(points: RawPointRow[], sessions: SessionR
       timestamp: p.timestamp,
     }));
     if (sessPts.length >= 2) {
-      methodPoints.push(...normalizeSessionSpeeds(sessPts));
+      for (const point of normalizeSessionSpeeds(sessPts)) methodPoints.push(point);
     } else {
-      methodPoints.push(...sessPts);
+      for (const point of sessPts) methodPoints.push(point);
     }
   }
   methodPoints.sort((a, b) => a.timestamp - b.timestamp); // инвариант глобального asc-потока
@@ -335,17 +350,36 @@ const iso = (ms: number) => new Date(ms).toISOString();
 export async function recomputeTripsForDevice(
   deviceId: string,
   fromMs: number,
-  opts?: { requestId?: string }
+  opts?: { requestId?: string; userId?: string | null }
 ): Promise<{ created: number; updated: number; deleted: number }> {
-  const requestId = opts?.requestId ?? crypto.randomUUID();
+  // Compatibility for system-wide callers: enumerate tenant/device pairs,
+  // then run the same scoped implementation for each owner (including legacy NULL).
+  if (!opts || !Object.prototype.hasOwnProperty.call(opts, "userId")) {
+    const owners = await libsql.execute({
+      sql: `SELECT userId FROM Session WHERE deviceId = ? UNION SELECT userId FROM Trip WHERE deviceId = ?`,
+      args: [deviceId, deviceId],
+    });
+    const total = { created: 0, updated: 0, deleted: 0 };
+    for (const row of owners.rows) {
+      const part = await recomputeTripsForDevice(deviceId, fromMs, {
+        ...opts, userId: row.userId == null ? null : String(row.userId),
+      });
+      total.created += part.created;
+      total.updated += part.updated;
+      total.deleted += part.deleted;
+    }
+    return total;
+  }
+  const userId = opts.userId ?? null;
+  const requestId = opts.requestId ?? crypto.randomUUID();
   const now = new Date().toISOString();
   // ——— 1. Записи окна: не удалённые, чей конец ≥ границы (запись, spans
   // границу, входит целиком — её точки нужны для полного leg-окна), asc.
   const sessRes = await libsql.execute({
     sql: `SELECT id, userId, deviceId, startTime, endTime, status FROM Session
-          WHERE deviceId = ? AND deletedAt IS NULL AND (endTime IS NULL OR endTime >= ?)
+          WHERE deviceId = ? AND userId IS ? AND deletedAt IS NULL AND (endTime IS NULL OR endTime >= ?)
           ORDER BY startTime ASC`,
-    args: [deviceId, new Date(fromMs - 1).toISOString()],
+    args: [deviceId, userId, new Date(fromMs - 1).toISOString()],
   });
   const sessions: SessionRow[] = (sessRes.rows as Record<string, unknown>[]).map((r) => ({
     id: String(r.id),
@@ -368,8 +402,8 @@ export async function recomputeTripsForDevice(
   // ——— 4. Diff с существующими поездками устройства ———
   const existingRes = await libsql.execute({
     sql: `SELECT id, startTime, endTime, spanStart, spanEnd, sessionIds, sessionCount, status, userId
-          FROM Trip WHERE deviceId = ? AND deletedAt IS NULL ORDER BY spanStart ASC`,
-    args: [deviceId],
+          FROM Trip WHERE deviceId = ? AND userId IS ? AND deletedAt IS NULL ORDER BY spanStart ASC`,
+    args: [deviceId, userId],
   });
   interface ExistingTrip {
     id: string;
@@ -588,26 +622,27 @@ export async function assignTripOnSessionFinalize(sessionId: string): Promise<vo
   if (!tripsEnabled()) return;
   try {
     const sessRes = await libsql.execute({
-      sql: `SELECT id, deviceId, startTime FROM Session WHERE id = ?`,
+      sql: `SELECT id, userId, deviceId, startTime FROM Session WHERE id = ?`,
       args: [sessionId],
     });
     if (sessRes.rows.length === 0) return;
     const s = sessRes.rows[0] as Record<string, unknown>;
     const deviceId = String(s.deviceId);
+    const userId = s.userId == null ? null : String(s.userId);
     const sessionStartMs = new Date(String(s.startTime)).getTime();
 
     // Последняя поездка устройства: если запись вливается в неё — пересчёт
     // от её начала (вся цепочка), иначе от начала записи.
     const lastTripRes = await libsql.execute({
-      sql: `SELECT startTime FROM Trip WHERE deviceId = ? AND deletedAt IS NULL ORDER BY spanStart DESC LIMIT 1`,
-      args: [deviceId],
+      sql: `SELECT startTime FROM Trip WHERE deviceId = ? AND userId IS ? AND deletedAt IS NULL ORDER BY spanStart DESC LIMIT 1`,
+      args: [deviceId, userId],
     });
     let fromMs = sessionStartMs - env().TRIP_SPLIT_SEC * 1000; // запас на границу
     if (lastTripRes.rows.length > 0) {
       const lastTripStart = new Date(String((lastTripRes.rows[0] as Record<string, unknown>).startTime)).getTime();
       if (Number.isFinite(lastTripStart)) fromMs = Math.min(fromMs, lastTripStart - 5_000);
     }
-    await recomputeTripsForDevice(deviceId, fromMs);
+    await recomputeTripsForDevice(deviceId, fromMs, { userId });
   } catch (err) {
     logger.warn("trip assignment after finalize failed (non-fatal)", {
       sessionId, error: err instanceof Error ? err.message : String(err),
@@ -667,12 +702,13 @@ export async function recomputeAfterSessionDelete(sessionId: string): Promise<vo
   if (!tripsEnabled()) return;
   try {
     const sessRes = await libsql.execute({
-      sql: `SELECT deviceId, startTime, endTime FROM Session WHERE id = ?`,
+      sql: `SELECT userId, deviceId, startTime, endTime FROM Session WHERE id = ?`,
       args: [sessionId],
     });
     if (sessRes.rows.length === 0) return;
     const s = sessRes.rows[0] as Record<string, unknown>;
     const deviceId = String(s.deviceId);
+    const userId = s.userId == null ? null : String(s.userId);
     const startMs = new Date(String(s.startTime)).getTime();
     const endMs = s.endTime == null ? Date.now() : new Date(String(s.endTime)).getTime();
     const margin = env().TRIP_SPLIT_SEC * 1000;
@@ -681,7 +717,7 @@ export async function recomputeAfterSessionDelete(sessionId: string): Promise<vo
     const fromMs = startMs - margin;
     const toMs = endMs + margin;
     void toMs; // верхняя граница — вся история устройства после fromMs (recompute до конца)
-    await recomputeTripsForDevice(deviceId, fromMs);
+    await recomputeTripsForDevice(deviceId, fromMs, { userId });
   } catch (err) {
     logger.warn("trip recompute after delete failed (non-fatal)", {
       sessionId, error: err instanceof Error ? err.message : String(err),
@@ -715,12 +751,18 @@ export async function joinNewSessionToTrip(
 ): Promise<string | null> {
   if (!tripsEnabled()) return null;
   try {
+    const source = await libsql.execute({
+      sql: "SELECT userId FROM Session WHERE id = ? AND deviceId = ? AND deletedAt IS NULL",
+      args: [sessionId, deviceId],
+    });
+    if (!source.rows.length) return null;
+    const userId = source.rows[0].userId == null ? null : String(source.rows[0].userId);
     for (let attempt = 0; attempt < 2; attempt++) {
       const lastRes = await libsql.execute({
         sql: `SELECT id, startTime, endTime, spanStart, spanEnd, sessionIds, sessionCount, interFragmentGapSec
               FROM Trip
-              WHERE deviceId = ? AND deletedAt IS NULL ORDER BY spanStart DESC LIMIT 1`,
-        args: [deviceId],
+              WHERE deviceId = ? AND userId IS ? AND deletedAt IS NULL ORDER BY spanStart DESC LIMIT 1`,
+        args: [deviceId, userId],
       });
       if (lastRes.rows.length === 0) return null;
       const t = lastRes.rows[0] as Record<string, unknown>;
@@ -734,7 +776,7 @@ export async function joinNewSessionToTrip(
             ? new Date(String(t.endTime)).getTime()
             : new Date(String(t.startTime)).getTime();
       if (!Number.isFinite(boundaryMs)) return null;
-      if (firstPointTsMs - boundaryMs >= env().TRIP_SPLIT_SEC * 1000) return null; // новая цепочка
+      if (firstPointTsMs < boundaryMs || firstPointTsMs - boundaryMs >= env().TRIP_SPLIT_SEC * 1000) return null; // новая цепочка
       // Состав (канонический порядок — asc по времени вхождения; новая запись
       // всегда позже последнего фрагмента существующего состава)
       let ids: string[] = [];

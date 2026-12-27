@@ -50,8 +50,8 @@ import {
   type CorpusWatermark,
   type SessionRates,
 } from "./eco-corpus-watermark";
-import { computeMethodologyMetrics, calibrateEcoScoreBaselinesFromCorpus, type EcoScoreBaselines } from "./metrics-methodology";
-import { plausibleIntervalM } from "./geo";
+import { calibrateEcoScoreBaselinesFromCorpus, type EcoScoreBaselines } from "./metrics-methodology";
+import { computeSessionStats } from "./session-stats";
 
 // ——— v2.40.3 (ревью 19-j, критик RR-2 «рестарт-бёрн»): персист watermark ———
 // ЧИСТЫЕ функции сериализации — в ./eco-corpus-watermark (без импортов,
@@ -60,15 +60,17 @@ import { plausibleIntervalM } from "./geo";
 
 const CORPUS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 минут (как прежде в stats-роуте)
 
-const g = globalThis as unknown as {
-  __ecoCorpusCache?: { baselines: EcoScoreBaselines; ts: number; sig: string | null; inflight: Promise<EcoScoreBaselines> | null; perSession: CorpusWatermark | null };
-};
-
-function store() {
-  if (!g.__ecoCorpusCache) {
-    g.__ecoCorpusCache = { baselines: calibrateEcoScoreBaselinesFromCorpus([]), ts: 0, sig: null, inflight: null, perSession: null };
+type CorpusCache = { baselines: EcoScoreBaselines; ts: number; sig: string | null; inflight: Promise<EcoScoreBaselines> | null; perSession: CorpusWatermark | null };
+const g = globalThis as unknown as { __ecoTenantCorpusCache?: Map<string, CorpusCache> };
+function store(key: string): CorpusCache {
+  const caches = g.__ecoTenantCorpusCache ??= new Map();
+  let value = caches.get(key);
+  if (!value) {
+    if (caches.size >= 128) caches.delete(caches.keys().next().value!);
+    value = { baselines: calibrateEcoScoreBaselinesFromCorpus([]), ts: 0, sig: null, inflight: null, perSession: null };
+    caches.set(key, value);
   }
-  return g.__ecoCorpusCache!;
+  return value;
 }
 
 // ——— v2.40.3 (ревью 19-j, критик RR-2 «рестарт-бёрн»): персист watermark ———
@@ -82,11 +84,11 @@ function store() {
 // (нет строки, исчерпана квота, битый JSON) = деградация к прежнему поведению
 // (полный sweep). Ключ в Setting попадает и в ночной бэкап — watermark
 // восстанавливается вместе с данными.
-async function loadPersistedWatermark(): Promise<CorpusWatermark | null> {
+async function loadPersistedWatermark(key: string): Promise<CorpusWatermark | null> {
   try {
     const res = await libsql.execute({
       sql: "SELECT value FROM Setting WHERE key = ?",
-      args: [CORPUS_WATERMARK_KEY],
+      args: [key],
     });
     const row = res.rows[0] as Record<string, unknown> | undefined;
     if (!row) return null;
@@ -96,7 +98,7 @@ async function loadPersistedWatermark(): Promise<CorpusWatermark | null> {
   }
 }
 
-async function persistWatermark(wm: CorpusWatermark): Promise<void> {
+async function persistWatermark(wm: CorpusWatermark, key: string): Promise<void> {
   try {
     const json = serializeWatermark(wm);
     if (watermarkSizeBytes(json) > CORPUS_WATERMARK_MAX_BYTES) {
@@ -106,7 +108,7 @@ async function persistWatermark(wm: CorpusWatermark): Promise<void> {
       return;
     }
     // D-14: единый UPSERT Setting (копия SQL в этом файле запрещена)
-    await upsertSetting(CORPUS_WATERMARK_KEY, json, "system:eco-corpus");
+    await upsertSetting(key, json, "system:eco-corpus");
   } catch (err) {
     // не фатально: sweep уже успешно завершён, in-memory watermark актуален;
     // не записали — после рестарта будет полный sweep (прежнее поведение)
@@ -116,11 +118,11 @@ async function persistWatermark(wm: CorpusWatermark): Promise<void> {
 
 /** Подпись корпуса: одна агрегатная строка — меняется только при
  * финализации/удалении записи или backfill точек в финализированную. */
-async function corpusSignature(): Promise<string> {
+async function corpusSignature(userId: string | null): Promise<string> {
   const res = await libsql.execute({
     sql: `SELECT COUNT(*) AS n, COALESCE(SUM(pointCount), 0) AS pts
-          FROM Session WHERE deletedAt IS NULL AND endTime IS NOT NULL`,
-    args: [],
+          FROM Session WHERE deletedAt IS NULL AND status = 'completed' AND userId IS ?`,
+    args: [userId],
   });
   const row = res.rows[0] as Record<string, unknown> | undefined;
   return `${Number(row?.n ?? 0)}:${Number(row?.pts ?? 0)}`;
@@ -132,14 +134,17 @@ async function corpusSignature(): Promise<string> {
  * коалесцируются в один проход (inflight-промис). v2.38.0: внутри TTL-окна
  * при НЕИЗМЕННОЙ подписи корпуса тяжёлый sweep не выполняется.
  */
-export async function getCorpusEcoBaselines(): Promise<EcoScoreBaselines> {
-  const s = store();
+export async function getCorpusEcoBaselines(userId: string | null = null): Promise<EcoScoreBaselines> {
+  // No cross-tenant reference corpus: one namespace for every user's private
+  // observations. Legacy callers only prewarm the legacy owner's corpus.
+  const key = `${CORPUS_WATERMARK_KEY}.tenant-v2:${JSON.stringify(userId)}`;
+  const s = store(key);
   if (Date.now() - s.ts < CORPUS_CACHE_TTL_MS) return s.baselines;
   if (s.inflight) return s.inflight;
   s.inflight = (async () => {
     let sig: string | null = null;
     try {
-      sig = await corpusSignature();
+      sig = await corpusSignature(userId);
     } catch {
       // транзиентный сбой подписи — ниже пробуем sweep как прежде
     }
@@ -152,8 +157,8 @@ export async function getCorpusEcoBaselines(): Promise<EcoScoreBaselines> {
       // v2.40.3 (рестарт-бёрн): in-memory watermark пуст (холодный процесс) —
       // пробуем продолжить диф с персистентного (1 маленькая строка Setting).
       // Неудача загрузки = null = полный sweep, как в v2.38.2.
-      const prev = s.perSession ?? (await loadPersistedWatermark());
-      const { baselines, perSession } = await computeCorpusBaselines(prev);
+      const prev = s.perSession ?? (await loadPersistedWatermark(key));
+      const { baselines, perSession } = await computeCorpusBaselines(prev, userId);
       if (sig != null) s.sig = sig;
       s.baselines = baselines;
       s.ts = Date.now();
@@ -162,7 +167,7 @@ export async function getCorpusEcoBaselines(): Promise<EcoScoreBaselines> {
       s.perSession = perSession;
       // v2.40.3: персист нового watermark — fire-and-forget, сбой не валит
       // ответ (ошибки внутри persistWatermark глотаются с warn)
-      void persistWatermark(perSession);
+      void persistWatermark(perSession, key);
       return baselines;
     } catch (err) {
       // сбой sweep: держим прежние базлайны, подпись НЕ запоминаем —
@@ -187,15 +192,15 @@ export async function getCorpusEcoBaselines(): Promise<EcoScoreBaselines> {
  *   с персистентного watermark)
  * @returns baselines + НОВЫЙ watermark (пер-сессионные rates) для кэша
  */
-async function computeCorpusBaselines(prev: CorpusWatermark | null): Promise<{ baselines: EcoScoreBaselines; perSession: CorpusWatermark }> {
+async function computeCorpusBaselines(prev: CorpusWatermark | null, userId: string | null): Promise<{ baselines: EcoScoreBaselines; perSession: CorpusWatermark }> {
   // ——— диф корпуса: метa-запрос Session (id/окна/pointCount) — сотни
   // маленьких строк вместо JOIN всех точек истории ———
   // (v2.16.0 I1: один JOIN вместо N+1; v2.38.0: только финализированные;
   // v2.38.2: только НОВЫЕ/ИЗМЕНИВШИЕСЯ — см. шапку модуля)
   const metaRes = await libsql.execute({
     sql: `SELECT id, startTime, endTime, pointCount FROM Session
-          WHERE deletedAt IS NULL AND endTime IS NOT NULL`,
-    args: [],
+          WHERE deletedAt IS NULL AND status = 'completed' AND userId IS ?`,
+    args: [userId],
   });
   const metas = new Map<string, { startTimeMs: number; endTimeMs: number; pointCount: number }>();
   for (const row of metaRes.rows as Record<string, unknown>[]) {
@@ -257,22 +262,14 @@ async function computeCorpusBaselines(prev: CorpusWatermark | null): Promise<{ b
       // sweep, пока pointCount не изменится)
       let rates: SessionRates | null = null;
       if (points.length >= 60) {
-        const lastTs = points[points.length - 1].timestamp;
-        const end = Number.isFinite(m.endTimeMs) ? m.endTimeMs : lastTs;
-        const durationSec = Math.max(0, (end - m.startTimeMs) / 1000);
-        // Дистанция — по ВСЕМ интервалам записи (гаверсинус), как прежде.
-        // v2.40.7 (N-3): интервалы-телепорты (v_impl > 200 км/ч) не входят —
-        // иначе корпус-дистанция раздувалась фантомами (см. plausibleIntervalM).
-        let distance = 0;
-        for (let i = 1; i < points.length; i++) {
-          distance += plausibleIntervalM(
-            points[i - 1].lat, points[i - 1].lon, points[i].lat, points[i].lon,
-            (points[i].timestamp - points[i - 1].timestamp) / 1000
-          );
-        }
-        const met = computeMethodologyMetrics(points, distance, durationSec);
-        if (met.ecoScore.value != null) {
-          rates = { braking: met.ecoScore.brakingRate, accel: met.ecoScore.accelRate, jerk: met.ecoScore.jerkRate };
+        const result = computeSessionStats({
+          id, startTime: new Date(m.startTimeMs).toISOString(),
+          endTime: Number.isFinite(m.endTimeMs) ? new Date(m.endTimeMs).toISOString() : null,
+          routeHash: null, topologyHash: null,
+        }, points);
+        if (result.kind === "full" && (result.payload.methodology.sessionReliability.value ?? 0) >= 0.6) {
+          const eco = result.payload.methodology.ecoScore;
+          if (eco.value != null) rates = { braking: eco.brakingRate, accel: eco.accelRate, jerk: eco.jerkRate };
         }
       }
       next.set(id, { rates, pointCount: m.pointCount });

@@ -1,3 +1,4 @@
+import { TRIP_SPLIT_SECONDS } from "../cloudflare-worker/data-contracts.js";
 // scripts/trip-heal.ts — GHA-движок лечения «кусков поездок» (CR-G, 2026-10-01).
 //
 // ЗАЧЕМ (docs/OPERATIONS.md §14 — полные выводы):
@@ -68,7 +69,7 @@ const GW_SECRET = process.env.D1_GATEWAY_SECRET ?? "";
 // v2 (CR-I, 03.10): дефолт 900 c = TRIP_SPLIT_SEC — ЕДИНЫЙ порог по METHODOLOGY.md
 // (§4.11/§4.11а: пауза >= 900 c — граница поездки). Окно 1800 (прошлый раунд)
 // давало флип-флоп: мост клеил <= 30 мин, приложение тут же рвало по 900 c.
-const MERGE_MAX_SEC = Number(process.env.TRIP_MERGE_MAX_SEC) > 0 ? Number(process.env.TRIP_MERGE_MAX_SEC) : 900;
+const MERGE_MAX_SEC = Number(process.env.TRIP_MERGE_MAX_SEC) > 0 ? Math.min(Number(process.env.TRIP_MERGE_MAX_SEC), TRIP_SPLIT_SECONDS) : TRIP_SPLIT_SECONDS;
 const MERGE_MAX_MS = MERGE_MAX_SEC * 1000;
 const TZ = process.env.HEAL_TZ ?? "Europe/Saratov";
 const APP_ORIGIN = (process.env.APP_ORIGIN ?? "https://poedzok.fun").replace(/\/+$/, "");
@@ -161,7 +162,20 @@ function log(obj: Record<string, unknown>): void {
 const t0 = Date.now();
 const now = Date.now();
 const nowIso = iso(now);
-const summary = { dryRun: DRY_RUN, deep: DEEP, retired: 0, softDeleted: 0, skippedMoving: 0, merged: 0, mergeSkipped: 0, audits: 0, repaired: 0, warmed: 0, errors: [] as string[] };
+const summary = { dryRun: DRY_RUN, deep: DEEP, retired: 0, qualityReview: 0, skippedMoving: 0, merged: 0, mergeSkipped: 0, audits: 0, repaired: 0, warmed: 0, errors: [] as string[] };
+
+// A heuristic is not permission to hide a user's observation.
+async function flagGpsReview(sid: string, nowIso: string, detach = false) {
+  const row = (await q("SELECT tags FROM Session WHERE id = ?", [sid]))[0];
+  if (!row) return;
+  let tags: unknown;
+  try { tags = JSON.parse(String(row.tags ?? "[]")); } catch { return; }
+  if (!Array.isArray(tags)) return;
+  await qBatch([{
+    sql: `UPDATE Session SET tags = ?, updatedAt = ?${detach ? ", tripId = NULL" : ""} WHERE id = ? AND deletedAt IS NULL AND tags IS ?`,
+    params: [JSON.stringify([...new Set([...tags, "gps-review"])]), nowIso, sid, row.tags ?? null],
+  }]);
+}
 
 try {
   // ============ 0) repairDanglingRefs (CR-H 2026-10-03) ============
@@ -194,11 +208,11 @@ try {
       const durSec = Math.max(Math.abs(Date.parse(String(s.endTime ?? s.startTime)) - Date.parse(String(s.startTime))) / 1000, 60);
       const rateStill = bboxMaxM / durSec < 1.4; // < 5 км/ч — не поездка
       if (bboxMaxM < 250 && rateStill) {
-        log({ t: "heal:repairDangling", sessionId: sid, mode: "softDelete", deviceId: String(s.deviceId), points: pc, bboxM: Math.round(bboxMaxM), dryRun: DRY_RUN });
+        log({ t: "heal:repairDangling", sessionId: sid, mode: "qualityReview", deviceId: String(s.deviceId), points: pc, bboxM: Math.round(bboxMaxM), dryRun: DRY_RUN });
         if (!DRY_RUN) {
-          await qBatch([{ sql: "UPDATE Session SET deletedAt = ?, updatedAt = ? WHERE id = ? AND deletedAt IS NULL", params: [nowIso, nowIso, sid] }]);
+          await flagGpsReview(sid, nowIso, true);
         }
-        summary.softDeleted++;
+        summary.qualityReview++;
       } else {
         log({ t: "heal:repairDangling", sessionId: sid, mode: "release", deviceId: String(s.deviceId), points: pc, bboxM: Math.round(bboxMaxM), dryRun: DRY_RUN });
         if (!DRY_RUN) {
@@ -241,7 +255,7 @@ try {
             [id, `%"${sid}"%`]
           );
           if (Number(ref[0]?.c ?? 0) === 0) {
-            await qBatch([{ sql: "UPDATE Session SET deletedAt = ?, updatedAt = ? WHERE id = ? AND deletedAt IS NULL AND tripId IS NULL", params: [nowIso, nowIso, sid] }]);
+            await flagGpsReview(sid, nowIso);
             log({ t: "heal:retireSession", sessionId: sid, ofTrip: id, dryRun: DRY_RUN });
           }
         } catch {
@@ -289,13 +303,11 @@ try {
     const durSec = Math.max(Math.abs(Date.parse(String(s.endTime ?? s.startTime)) - Date.parse(String(s.startTime))) / 1000, 60);
     const rateStill = bboxMaxM / durSec < 1.4;
     if (speedStill && (bboxStill || rateStill)) {
-      log({ t: "heal:softDelete", sessionId: sid, deviceId: String(s.deviceId), startTime: String(s.startTime), points: pc, maxSpeed, bboxM: Math.round(bboxMaxM), rateMs: +(bboxMaxM / durSec).toFixed(2), dryRun: DRY_RUN });
+      log({ t: "heal:qualityReview", sessionId: sid, deviceId: String(s.deviceId), startTime: String(s.startTime), points: pc, maxSpeed, bboxM: Math.round(bboxMaxM), rateMs: +(bboxMaxM / durSec).toFixed(2), dryRun: DRY_RUN });
       if (!DRY_RUN) {
-        await qBatch([
-          { sql: "UPDATE Session SET deletedAt = ?, updatedAt = ? WHERE id = ? AND deletedAt IS NULL", params: [nowIso, nowIso, sid] },
-        ]);
+        await flagGpsReview(sid, nowIso);
       }
-      summary.softDeleted++;
+      summary.qualityReview++;
     } else {
       summary.skippedMoving++;
     }
@@ -337,7 +349,7 @@ try {
   const pairs: Array<{ a: TripRow; b: TripRow; gapMs: number }> = [];
   for (const a of trips) {
     for (const b of trips) {
-      if (a.id === b.id || a.deviceId !== b.deviceId) continue;
+      if (a.id === b.id || a.deviceId !== b.deviceId || a.userId !== b.userId) continue;
       if (a.spanEnd == null || b.spanStart < a.spanEnd) continue; // только непересекающиеся
       const gapMs = b.spanStart - a.spanEnd;
       if (gapMs < MERGE_MAX_MS) pairs.push({ a, b, gapMs });

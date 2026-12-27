@@ -1,10 +1,12 @@
+import { parseGpsTimestamp as parseTimestamp, ingestLedgerDevice } from "./data-contracts.js";
+export { parseTimestamp };
 // cloudflare-worker/ingest-port.js — v2.39.0 (§B1, docs/OPTIMIZATION-PROPOSAL.md
 // Вариант B, этап B1): ПОРТАТИВНЫЙ МОДУЛЬ EDGE-ИНЖЕСТА для d1-gateway-воркера.
 //
 // ЦЕЛЬ: вынести приём GPS-батчей из Render (Франкфурт) на Cloudflare edge —
 // рядом и с отправителем (РФ), и с D1. Валидация + нормализация + построение
 // стейтментов — зеркала канонического /api/ingest (v2.38.2) и его фильтров
-// (F38/F39: единый parse-timestamp, окно ±24 ч, accuracy ≤ 100 м), чтобы
+// (F38/F39: единый parse-timestamp, окно ±24 ч, сохранение исходной accuracy), чтобы
 // ОДИН И ТОТ ЖЕ батч проходил одинаково по обоим путям (никакой «двойной
 // семантики» — иначе переключение канала меняет записанные данные).
 //
@@ -59,18 +61,6 @@ const CLIENT_ID_RE = /^[a-zA-Z0-9_-]+$/;
 // /1e6), ISO-строка; невалидное → null. Портирован 1:1 — включая ветки
 // диапазонов (диапазон [1e15, 1e16) раньше давал 1970 — здесь честные µs).
 /** @param {string} raw @returns {number | null} мс epoch */
-export function parseTimestamp(raw) {
-  const num = Number(raw);
-  if (!isNaN(num) && String(raw).trim() !== "") {
-    if (num >= 1e16) return Math.floor(num / 1e6); // наносекунды
-    if (num >= 1e13) return Math.floor(num / 1e3); // микросекунды
-    if (num >= 1e10) return num; // миллисекунды
-    if (num >= 1e9) return num * 1000; // секунды → мс
-    return null; // не правдоподобное число
-  }
-  const d = new Date(String(raw));
-  return isNaN(d.getTime()) ? null : d.getTime();
-}
 
 // ——— валидация: ЗЕРКАЛО zIngestBody (validation.ts) без Zod ———
 /**
@@ -151,7 +141,7 @@ export function validateIngestBody(body) {
  */
 export function normalizeIngestPoints(points, nowMs) {
   let droppedTimestamp = 0;
-  let droppedInaccurate = 0;
+  const droppedInaccurate = 0;
   /** @type {Array<{lat: number, lon: number, speed: number | null, altitude: number | null, accuracy: number | null, bearing: number | null, timestampMs: number}>} */
   const normalized = [];
   for (const p of points) {
@@ -161,10 +151,6 @@ export function normalizeIngestPoints(points, nowMs) {
       continue;
     }
     const acc = p.accuracy == null ? null : Number(p.accuracy);
-    if (acc != null && acc > MAX_TRUSTED_ACCURACY_M) {
-      droppedInaccurate++;
-      continue;
-    }
     normalized.push({
       lat: Number(p.lat),
       lon: Number(p.lon),
@@ -519,7 +505,7 @@ export async function handleEdgeIngest(request, env) {
           error: "All points rejected by input filters",
           dropped: { timestamp: droppedTimestamp, accuracy: droppedInaccurate },
           plausibilityWindowHours: TS_PLAUSIBILITY_MS / (60 * 60 * 1000),
-          maxAccuracyM: MAX_TRUSTED_ACCURACY_M,
+          maxAccuracyM: null, // uncertainty is retained, not an input rejection
         },
         400,
         requestId
@@ -591,7 +577,7 @@ export async function handleEdgeIngest(request, env) {
 //   • нативный формат: массив / {payload|points|data|records|…} / именованные
 //     записи {name,time,values} / вложенный {data:{location:[…]}} — весь
 //     экстрактор контейнеров (v2.10.7/v2.10.8) с гистограммой для диагностики;
-//   • фильтры: parseTimestamp (магнитуда F74), ±24 ч, accuracy ≤ 100 м,
+//   • фильтры: parseTimestamp (магнитуда F74), ±24 ч, сохранение исходной accuracy,
 //     lat/lon диапазоны, маркер «нет фиксa» (-1,-1), speed/altitude/bearing
 //     диапазоны — зеркала extractPoint;
 //   • идемпотентность IngestMessage(deviceId, messageId): быстрая проверка
@@ -691,7 +677,6 @@ export async function verifyEdgeItToken(env, token) {
 const DEVICE_ID_RE = /^[A-Za-z0-9_.:\- ]{1,64}$/;
 const DEVICE_NAME_RE = /^[^\n\r]{1,128}$/;
 const MAX_BATCH_ITEMS = 5000;
-const MAX_POINT_ACCURACY_M = 100; // AUDIT B-5 (зеркало; = MAX_TRUSTED_ACCURACY_M)
 const ARRAY_KEYS = [
   "payload", "points", "data", "records", "readings", "sensors",
   "measurements", "samples", "locations", "entries", "batches",
@@ -952,7 +937,7 @@ export async function handleEdgeSensorLogger(request, env) {
     if (hasMsgId) {
       try {
         const seen = await env.DB.prepare("SELECT 1 FROM IngestMessage WHERE deviceId = ? AND messageId = ? LIMIT 1")
-          .bind(deviceId, String(msgId)).first();
+          .bind(ingestLedgerDevice(ingestUserId, deviceId), String(msgId)).first();
         if (seen) {
           return jsonResponse(
             { ok: true, duplicate: true, message: "Batch already processed (messageId seen)", deviceId, deviceName },
@@ -978,17 +963,13 @@ export async function handleEdgeSensorLogger(request, env) {
     }
 
     const nowMs = Date.now();
-    let droppedInaccurate = 0;
+    const droppedInaccurate = 0;
     let droppedUnparsed = 0;
     const points = [];
     for (const item of items) {
       const p = extractPoint(item, nowMs);
       if (p == null) {
         droppedUnparsed++;
-        continue;
-      }
-      if (p.accuracy != null && p.accuracy > MAX_POINT_ACCURACY_M) {
-        droppedInaccurate++;
         continue;
       }
       points.push(p);
@@ -1113,7 +1094,7 @@ export async function handleEdgeSensorLogger(request, env) {
     if (hasMsgId) {
       try {
         await env.DB.prepare("INSERT OR IGNORE INTO IngestMessage (deviceId, messageId, firstSeenAt) VALUES (?, ?, ?)")
-          .bind(deviceId, String(msgId), new Date(nowMs).toISOString()).run();
+          .bind(ingestLedgerDevice(ingestUserId, deviceId), String(msgId), new Date(nowMs).toISOString()).run();
       } catch { /* нет таблицы на старых БД — не фатально */ }
     }
 

@@ -31,6 +31,8 @@ on:
         description: "preflight | deploy | rollback"
         required: true
         default: "preflight"
+        type: choice
+        options: [preflight, deploy, rollback]
       rollback_version_id:
         description: "(только mode=rollback) version_id для восстановления"
         required: false
@@ -44,7 +46,10 @@ permissions:
   contents: read
 
 jobs:
+  quality:
+    uses: ./.github/workflows/ci.yml
   deploy:
+    needs: quality
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -63,7 +68,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: 1.3.4
 
       - uses: actions/setup-node@v4
         with:
@@ -87,4 +92,6 @@ jobs:
 
       - name: "Rollback"
         if: github.event.inputs.mode == 'rollback'
-        run: node scripts/deploy-telemat-web.mjs rollback "${{ github.event.inputs.rollback_version_id }}"
+        env:
+          ROLLBACK_VERSION_ID: ${{ github.event.inputs.rollback_version_id }}
+        run: node scripts/deploy-telemat-web.mjs rollback "$ROLLBACK_VERSION_ID"

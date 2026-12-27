@@ -1,3 +1,4 @@
+import { TRIP_SPLIT_SECONDS } from "./data-contracts.js";
 // d1-gateway v3 (CR-C, 2026-09-30) — аутентифицированный SQL-шлюз над Cloudflare D1.
 // Деплой: Workers API (module syntax). БД привязана биндингом DB.
 // Auth: заголовок X-Gateway-Secret — основной секрет GATEWAY_SECRET (secret_text)
@@ -54,7 +55,7 @@
 //  Мелочи: пустые catch {} → console.warn с контекстом; /health version 2.44.0.
 //
 // ─── v3.2 (CR-I, 2026-10-03 «хватит ломаться»: деплой по рунбуку §14.3 + политика склейки по METHODOLOGY.md) ───
-//  F10 fmSoftDeleteStandingOrphans: порт шага 2 GHA-моста (бой 01-03.10) —
+//  F10 fmFlagStandingOrphans: порт шага 2 GHA-моста (бой 01-03.10) —
 //     осиротевшие completed-сессии БЕЗ ДВИЖЕНИЯ (maxSpeed < 2 м/с И
 //     (bbox < 250 м ИЛИ bbox/длительность < 1,4 м/с — кейс GPS-дрейфа
 //     f53153d4)) → Session.deletedAt (мягко, обратимо; FM-роллап и
@@ -1616,7 +1617,7 @@ async function fmAdoptOrphans(env, now, out) {
     `SELECT id, deviceId, userId, startTime, endTime, pointCount
        FROM Session
       WHERE tripId IS NULL AND status = 'completed' AND deletedAt IS NULL
-        AND pointCount >= 3
+        AND pointCount >= 3 AND COALESCE(tags, '') NOT LIKE '%"gps-review"%'
       ORDER BY startTime ASC LIMIT 3`
   ).all();
   for (const s of orphans.results ?? []) {
@@ -1630,11 +1631,11 @@ async function fmAdoptOrphans(env, now, out) {
     const cands = await env.DB.prepare(
       `SELECT id, sessionIds, sessionCount, spanStart, spanEnd, startTime, endTime, userId
          FROM Trip
-        WHERE deviceId = ? AND deletedAt IS NULL
+        WHERE deviceId = ? AND userId IS ? AND deletedAt IS NULL
           AND datetime(spanEnd) >= datetime(?)
           AND datetime(spanStart) <= datetime(?)
         ORDER BY datetime(spanStart) ASC LIMIT 5`
-    ).bind(String(s.deviceId), startIso, endIso).all();
+    ).bind(String(s.deviceId), s.userId ?? null, startIso, endIso).all();
     let best = null;
     let bestOverlap = -Infinity;
     for (const t of cands.results ?? []) {
@@ -1798,7 +1799,7 @@ const TRIP_SPLIT_MS = 900_000; // = TRIP_SPLIT_SEC (900 c) приложения,
 // re-split → merge-движок вклеивает обратно).
 function fmMergeMaxMs(env) {
   const v = Number(env && env.FM_TRIP_MERGE_MAX_SEC);
-  return Number.isFinite(v) && v >= 60 ? v * 1000 : 1_800_000;
+  return (Number.isFinite(v) && v >= 60 ? Math.min(v, TRIP_SPLIT_SECONDS) : TRIP_SPLIT_SECONDS) * 1000;
 }
 
 /** MAX(endTime)/MIN(startTime) живых сессий по списку id (чанки ≤90 — лимит
@@ -1833,7 +1834,7 @@ async function fmMergeUndercut(env, now, out) {
             a.userId AS aUserId, b.userId AS bUserId,
             CAST((julianday(datetime(b.spanStart)) - julianday(datetime(a.spanEnd))) * 86400000 AS INTEGER) AS gapMs
        FROM Trip a
-       JOIN Trip b ON a.deviceId = b.deviceId AND a.id <> b.id
+       JOIN Trip b ON a.deviceId = b.deviceId AND a.userId IS b.userId AND a.id <> b.id
          AND datetime(a.spanStart) < datetime(b.spanStart)
          AND datetime(b.spanStart) >= datetime(a.spanEnd)
          AND datetime(b.spanStart) < datetime(a.spanEnd, '+' || ? || ' seconds')
@@ -1955,7 +1956,7 @@ async function fmRetireStaticTrips(env, now, out) {
   }
 }
 
-// ——— v3.2 (CR-I F10): fmSoftDeleteStandingOrphans — санитайзер мусорных сирот ———
+// ——— v3.2 (CR-I F10): fmFlagStandingOrphans — санитайзер мусорных сирот ———
 // Порт шага 2 GHA-моста trip-heal.ts (боевой режим 01-03.10). RC2-хвост:
 // даже с SESSION_GAP_MS=900000 одиночные сердцебиения через >15 мин тишины
 // рождают 1-точечные completed-сироты — движок adopt их игнорирует
@@ -1968,11 +1969,12 @@ async function fmRetireStaticTrips(env, now, out) {
 // ( GPS-дрейф на стоянке даёт bbox 250-400 м, но скорость смещения < 5 км/ч —
 //   кейс f53153d4; реальная езда даёт либо maxSpeed ≥ 2, либо км-масштаб ).
 // ≤20 кандидатов/тик (свежие первыми), окно 2 суток, pointCount ≤ 3000.
-async function fmSoftDeleteStandingOrphans(env, now, out) {
+async function fmFlagStandingOrphans(env, now, out) {
   const sinceIso = new Date(now - 2 * 86400000).toISOString();
   const orphans = await env.DB.prepare(
-    `SELECT id, deviceId, startTime, endTime, pointCount FROM Session
+    `SELECT id, deviceId, startTime, endTime, pointCount, tags FROM Session
       WHERE tripId IS NULL AND status = 'completed' AND deletedAt IS NULL AND startTime > ?
+        AND COALESCE(tags, '') NOT LIKE '%"gps-review"%'
       ORDER BY startTime DESC LIMIT 20`
   ).bind(sinceIso).all();
   for (const s of orphans.results ?? []) {
@@ -2002,11 +2004,14 @@ async function fmSoftDeleteStandingOrphans(env, now, out) {
     const rateStill = bboxMaxM / durSec < 1.4; // < 5 км/ч — пешеход/дрейф
     if (speedStill && (bboxMaxM < 250 || rateStill)) {
       const nowIso = new Date(now).toISOString();
+      let tags;
+      try { tags = JSON.parse(String(s.tags ?? "[]")); } catch { continue; }
+      if (!Array.isArray(tags)) continue; // preserve unrecognized user data
       await env.DB.prepare(
-        `UPDATE Session SET deletedAt = ?, updatedAt = ? WHERE id = ? AND deletedAt IS NULL`
-      ).bind(nowIso, nowIso, sid).run();
-      console.log(JSON.stringify({ t: "fm:softDelete", sessionId: sid, deviceId: String(s.deviceId), points: pc, bboxM: Math.round(bboxMaxM) }));
-      out.softDeleted = (out.softDeleted ?? 0) + 1;
+        `UPDATE Session SET tags = ?, updatedAt = ? WHERE id = ? AND deletedAt IS NULL AND tags IS ?`
+      ).bind(JSON.stringify([...new Set([...tags, "gps-review"])]), nowIso, sid, s.tags ?? null).run();
+      console.log(JSON.stringify({ t: "fm:qualityReview", sessionId: sid, points: pc, bboxM: Math.round(bboxMaxM) }));
+      out.qualityReview = (out.qualityReview ?? 0) + 1;
     }
   }
 }
@@ -2021,7 +2026,7 @@ async function fmEngineTick(env) {
   const todayKey = rollupDayKey(now, zone);
   const yesterdayKey = rollupDayKey(now - 86400000, zone);
   const kv = env.KV;
-  const out = { todayRows: 0, froze: 0, refresh7d: false, tsw: null, backupReaped: 0, adopted: 0, merged: 0, retired: 0, silentAudits: 0, softDeleted: 0, dayAudit: null, resyncStatsV3: null }; // v3.6: +dayAudit/+resyncStatsV3
+  const out = { todayRows: 0, froze: 0, refresh7d: false, tsw: null, backupReaped: 0, adopted: 0, merged: 0, retired: 0, silentAudits: 0, qualityReview: 0, dayAudit: null, resyncStatsV3: null }; // v3.6: +dayAudit/+resyncStatsV3
   // 1) backfill-once (идемпотентен по KV-маркеру)
   try {
     await fmBackfillOnce(env, zone, yesterdayKey);
@@ -2110,7 +2115,7 @@ async function fmEngineTick(env) {
       console.log(JSON.stringify({ level: "warn", msg: "fm retire failed", error: String((e && e.message) || e) }));
     }
     try {
-      await fmSoftDeleteStandingOrphans(env, now, out); // v3.2 F10: мусорные сироты — до adopt (мусор наружу, движущиеся — adopt'у)
+      await fmFlagStandingOrphans(env, now, out); // v3.2 F10: мусорные сироты — до adopt (мусор наружу, движущиеся — adopt'у)
     } catch (e) {
       console.log(JSON.stringify({ level: "warn", msg: "fm softDelete standing orphans failed", error: String((e && e.message) || e) }));
     }
@@ -2306,7 +2311,7 @@ const worker = {
       // v2.42.0: + TripCalc в ALLOWED_TABLES + CREATE_TRIPCALC_RE.
       // v3 (CR-C): gateway v3 — двойной секрет + схлопывание кронов + FM +
       // adopt/merge (полный список — шапка файла / docs/OPERATIONS.md §13).
-      return json({ ok: true, gateway: "d1", db: env.DB ? "bound" : "missing-binding", version: "2.48.0" });
+      return json({ ok: true, gateway: "d1", db: env.DB ? "bound" : "missing-binding", version: "2.49.0" });
     }
 
     // v2.39.1 (§B1): edge-инжест — ДО гейта X-Gateway-Secret: канал имеет

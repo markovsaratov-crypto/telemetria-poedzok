@@ -27,12 +27,12 @@
 //     обоих источников, покрыты unit-тестами).
 import { NextRequest } from "next/server";
 import { z } from "zod";
-import { db, batchChunked } from "@/lib/db";
+import { db, libsql, batchChunked } from "@/lib/db";
 import { authorizeRequest, getUserIdFromRequest } from "@/lib/auth";
 import { json } from "@/lib/http-utils";
 import { logger } from "@/lib/logger";
 import { writeAudit } from "@/lib/audit";
-import { buildRestoreStatements, type BackupDump } from "@/lib/restore-core";
+import { buildRestoreStatements, validateBackupDump, referencedBackupUserIds, type BackupDump } from "@/lib/restore-core";
 import { findGitHubBackupForRestore, downloadDecryptedBackupAsset, isGitHubBackupConfigured } from "@/lib/github-backup";
 import { promises as fs } from "fs";
 import { createHash } from "crypto";
@@ -199,6 +199,7 @@ export async function POST(request: NextRequest) {
     let dump: BackupDump;
     try {
       dump = JSON.parse(content) as BackupDump;
+      validateBackupDump(dump);
     } catch (err) {
       logger.warn("Restore: dump is not valid JSON", { requestId, backupId, error: err instanceof Error ? err.message : String(err) });
       return json({ error: "Backup file is not valid JSON" }, 422, { "X-Request-Id": requestId });
@@ -214,6 +215,18 @@ export async function POST(request: NextRequest) {
     // начинается с полного DELETE). На libsql/Turso — прежний одиночный
     // атомарный batch (hrana-HTTP: BEGIN/COMMIT отдельными execute() не
     // гарантируют транзакцию).
+    const requiredUsers = referencedBackupUserIds(dump);
+    for (let i = 0; i < requiredUsers.length; i += 90) {
+      const ids = requiredUsers.slice(i, i + 90);
+      const existing = await libsql.execute({
+        sql: `SELECT id FROM User WHERE id IN (${ids.map(() => "?").join(", ")})`, args: ids,
+      });
+      const available = new Set(existing.rows.map(row => String(row.id)));
+      if (ids.some(id => !available.has(id))) {
+        return json({ error: "Restore requires accounts with the original user IDs before any data is replaced", code: "restore_users_missing" }, 409, { "X-Request-Id": requestId });
+      }
+    }
+
     const restoredAt = new Date().toISOString();
     let tablesCount: Record<string, number>;
     try {

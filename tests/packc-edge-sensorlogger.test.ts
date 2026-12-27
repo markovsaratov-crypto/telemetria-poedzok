@@ -106,7 +106,7 @@ describe("§C P2: extractPoint — фильтры зеркала route.ts", () =
     expect(extractPoint(mk({ time: NOW + 25 * 3600_000 }), NOW)).toBeNull();
     expect(extractPoint(mk({ time: NOW - 23 * 3600_000 }), NOW)).not.toBeNull();
   });
-  it("accuracy > 100 м отбрасывается на входе (AUDIT B-5)", () => {
+  it("accuracy > 100 м сохраняется в исходной точке", () => {
     const p = extractPoint(mk({ location: { latitude: 51.53, longitude: 46.03, horizontalAccuracy: 400 } }), NOW);
     // фильтр accuracy живёт в основном конвейере (как в route.ts) — extractPoint
     // помечает значение; конвейер ниже отбрасывает (зеркало точное)

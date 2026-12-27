@@ -18,8 +18,10 @@ const base = defineCloudflareConfig({
   // старте (важно на free-плане Workers: 10 мс CPU/инвокация).
 });
 
-export default {
+const cloudflareConfig = {
   ...base,
   // Свап прокси → edge-middleware только на время next build (см. шапку).
   buildCommand: "node scripts/cf-proxy-swap.mjs -- npm run build",
 };
+
+export default cloudflareConfig;

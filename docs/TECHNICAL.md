@@ -1,5 +1,8 @@
 # «Телемат» — Техническая документация
 
+> **Актуальность:** исторические сведения о проде и старом контуре не являются инструкцией к текущему выпуску. Действующие правила, архитектура и ограничения — [CURRENT.md](CURRENT.md). Состояние инфраструктуры требует отдельной проверки.
+
+
 **Продукт:** Телемат — PWA-платформа записи и анализа телеметрии автомобильных поездок.
 **Версия:** 2.40.0 (18.09.2026 — на базе v2.39.1: §B5 Cron Triggers d1-gateway (планировщик вместо cron-сервисов Render, расписания 1:1 + worker-tick */1), §B1-complete алиас /api/ingest, §T-DELTA мигратор Turso-дельты (состояние в KV, /admin/turso-migrate), §B6 OpenNext (@opennextjs/cloudflare) — сайт собирается под CF Workers; Turso-инцидент 17-18.09 закрыт 18.09 08:10 UTC: env-пара D1_GATEWAY_* выставлена через Render API, prod снова на D1-шлюзе; откат — ветка backup/pre-fixpacks-2026-09-17-clean)
 **Продакшен:** https://poedzok.fun (пользовательский домен через TurboFlare CDN; origin — https://telemetria-poedzok.onrender.com, ранбук — `docs/CUSTOM_DOMAIN.md`)

@@ -67,7 +67,7 @@ describe("restore-core: buildRestoreStatements", () => {
 
   it("неизвестные колонки отбрасываются (инъекция/мусор дампа)", () => {
     const dump: BackupDump = {
-      version: "x", timestamp: "x",
+      ...miniDump(),
       Session: [{ id: "s1", evil: "DROP TABLE Session;--", userId: "u1" } as Record<string, unknown>],
     };
     const { stmts } = buildRestoreStatements(dump, "b");
@@ -100,5 +100,28 @@ describe("restore-core: countDumpRows (read-back drill)", () => {
     expect(counts.GpsPoint).toBe(1);
     expect(counts.Setting).toBe(0);
     expect(counts.users).toBeUndefined();
+  });
+});
+
+
+describe("restore preflight regressions", () => {
+  it.each([null, [], {}, { version: "x", timestamp: "x", Session: [], GpsPoint: [] }])("rejects invalid dump before producing deletes", (dump) => {
+    expect(() => buildRestoreStatements(dump as BackupDump, "b")).toThrow();
+  });
+  it("rejects dangling GPS references and tenant-mixed trip composition", () => {
+    const dump = miniDump();
+    (dump.GpsPoint as Record<string, unknown>[])[0].sessionId = "missing";
+    expect(() => buildRestoreStatements(dump,"b")).toThrow(/missing Session/);
+    const mixed = miniDump();
+    mixed.Trip = [{id:"t", userId:"someone-else", deviceId:"d1", sessionIds:'["s1"]'}];
+    expect(() => buildRestoreStatements(mixed,"b")).toThrow(/foreign Session/);
+  });
+  it("preserves trip routing jobs in a restore", () => {
+    const dump = miniDump();
+    dump.TrafficJob = [{ id:"job", tripId:"trip", sessionId:null, status:"completed" }];
+    const result = buildRestoreStatements(dump,"b");
+    const stmt = result.stmts.find(s=>s.sql.startsWith("INSERT INTO TrafficJob"))!;
+    expect(stmt.sql).toContain("tripId");
+    expect(stmt.args).toContain("trip");
   });
 });

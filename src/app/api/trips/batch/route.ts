@@ -13,7 +13,6 @@ import { authorizeRequest } from "@/lib/auth";
 import { dataScopeFor } from "@/lib/scope";
 import { json, jsonWithEtag, computeWeakEtag } from "@/lib/http-utils";
 import { logger } from "@/lib/logger";
-import { getCorpusEcoBaselines } from "@/lib/eco-corpus";
 import { parseBatchIds, batchCacheKey } from "@/lib/batch-points";
 import { getTtlCache } from "@/lib/ttl-cache";
 import { trackLatency } from "@/lib/latency";
@@ -56,7 +55,6 @@ export async function GET(request: NextRequest) {
       return jsonWithEtag(cached.body, cached.etag, request, 200, { "X-Request-Id": requestId, "X-Cache": "ttl" });
     }
 
-    const baselines = await getCorpusEcoBaselines(); // ОДНА corpus-калибровка на батч (§7.3)
     const stats: Record<string, unknown>[] = [];
     const missing: string[] = [];
 
@@ -68,7 +66,7 @@ export async function GET(request: NextRequest) {
         trip != null &&
         (scope.mode === "all" || (scope.mode === "unclaimed" && trip.userId == null) || (scope.mode === "own" && trip.userId === scope.userId));
       if (!trip || !visible) return null;
-      const payload = await computeTripStats(trip, baselines);
+      const payload = await computeTripStats(trip);
       if (payload == null) return null;
       return payload as unknown as Record<string, unknown>;
     };

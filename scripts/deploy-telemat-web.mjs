@@ -337,6 +337,9 @@ switch (cmd) {
     break;
   }
   case "deploy": {
+    // CLI deployments must pass the same checks as GitHub Actions.
+    const checks = spawnSync("npm", ["run", "check"], { stdio: "inherit" });
+    if (checks.status !== 0) fail("Проверки качества не пройдены — деплой остановлен");
     if (!TOKEN) fail("CLOUDFLARE_API_TOKEN не задан — задайте репо-секрет CLOUDFLARE_API_TOKEN (шаблон «Edit Cloudflare Workers») и перезапустите");
     if (!(await parity())) fail("ПАРИТЕТ НАРУШЕН — деплой заблокирован");
     await cfSnapshot();
@@ -360,6 +363,7 @@ switch (cmd) {
   }
   case "rollback": {
     const vid = process.argv[3];
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(vid ?? "")) fail("Некорректный version_id отката");
     if (!vid) fail("usage: rollback <version_id>");
     const r = await cf(`/accounts/${ACCOUNT}/workers/scripts/${WORKER}/deployments`, {
       method: "POST",

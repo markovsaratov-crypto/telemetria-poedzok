@@ -1,6 +1,6 @@
 {
   "name": "telemetria-poedzok",
-  "version": "2.44.0",
+  "version": "2.49.0",
   "private": true,
   "scripts": {
     "dev": "next dev -p ${PORT:-3000}",
@@ -11,7 +11,8 @@
     "db:push": "prisma db push",
     "db:push:danger": "echo '⚠️  db:push:danger: prisma db push --accept-data-loss — ДЕСТРУКТИВНО (может дропнуть/пересоздать таблицы и данные). Только для локальной песочницы, НЕ для прода (Prisma здесь — источник типов; схема прода — фактическая D1, см. docs/OPERATIONS.md §5).' && prisma db push --accept-data-loss",
     "db:generate": "prisma generate",
-    "test": "vitest run"
+    "test": "vitest run",
+    "check": "npm run lint:secrets && prisma generate && tsc --noEmit && tsc --noEmit -p tsconfig.test.json && eslint . && vitest run && esbuild cloudflare-worker/d1-gateway.js --bundle --format=esm --platform=neutral --outfile=/tmp/telemat-gateway-check.mjs && node --check /tmp/telemat-gateway-check.mjs"
   },
   "dependencies": {
     "@libsql/client": "^0.17.4",
@@ -91,5 +92,6 @@
     "prisma": true,
     "unrs-resolver": true,
     "workerd@1.20260923.1": true
-  }
+  },
+  "packageManager": "bun@1.3.4"
 }

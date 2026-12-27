@@ -101,7 +101,8 @@ export async function GET(request: NextRequest) {
     // МОМЕНТА записи, live-пересчёт — с текущими. После рекалибровки корпуса
     // (изменение ECO_SCORE_CAP_BASELINE / рост корпуса) — поднять
     // SESSION_CACHE_VERSION в session-cache.ts: все кэши пересчитаются on-demand.
-    const ecoBaselines = staleIds.length > 0 ? await getCorpusEcoBaselines() : undefined;
+    const owners = new Set(live.filter(e => staleIds.includes(e.id)).map(e => e.userId ?? null));
+    const baselinesByOwner = new Map(await Promise.all([...owners].map(async (userId) => [userId, await getCorpusEcoBaselines(userId)] as const)));
 
     // ——— 1 запрос TrafficJob: план-факт всех сессий сразу (живой, НЕ из кэша:
     // воркер дорабатывает джобы после финализации) ———
@@ -136,7 +137,7 @@ export async function GET(request: NextRequest) {
         routeHash: entry.routeHash,
         topologyHash: entry.topologyHash,
       };
-      const result = computeSessionStats(meta, points, ecoBaselines);
+      const result = computeSessionStats(meta, points, baselinesByOwner.get(entry.userId ?? null));
       // write-through: cachePointCount = pointCount меты НА МОМЕНТ SELECT
       // (инжест инкрементит мету → новые точки инвалидируют кэш; гонка и
       // исторические расхождения — см. persistSessionCaches)

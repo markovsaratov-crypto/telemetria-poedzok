@@ -206,20 +206,21 @@ async function route2Gis(
   if (!key) return null;
   if (!checkCircuit("2gis")) return null;
   try {
-    // R5.1: align with src/lib/routing/chain.ts — routing.api.2gis.ru is dead,
-    // use catalog.api.2gis.ru (works globally with the configured key).
-    // Optional Cloudflare Worker proxy override via TWO_GIS_PROXY_URL.
+    // Reference worker is isolated from the main project; mirror the v7 contract.
     const proxyUrl = envString("TWO_GIS_PROXY_URL");
-    const baseUrl = proxyUrl || "https://catalog.api.2gis.ru";
-    const url = `${baseUrl}/carrouting/6.0.0/global?key=${key}`;
-    const res = await fetch(url, {
+    const apiUrl = new URL(proxyUrl || "https://routing.api.2gis.com");
+    apiUrl.pathname = apiUrl.pathname.replace(/\/$/, "") + "/routing/7.0.0/global";
+    apiUrl.searchParams.set("key", key);
+    const res = await fetch(apiUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         points: [
-          { lat: startLat, lon: startLon },
-          { lat: endLat, lon: endLon },
+          { lat: startLat, lon: startLon, type: "stop" },
+          { lat: endLat, lon: endLon, type: "stop" },
         ],
+        transport: "driving", output: "detailed", locale: "ru",
+        route_mode: "fastest", traffic_mode: "jam",
       }),
       signal: AbortSignal.timeout(15000),
     });
@@ -228,6 +229,8 @@ async function route2Gis(
       return null;
     }
     const data = (await res.json()) as {
+      status?: string;
+      type?: string;
       result?: Array<{
         total_distance?: number;
         total_duration?: number;
@@ -247,13 +250,20 @@ async function route2Gis(
         }>;
       }>;
     };
-    if (!data.result || !data.result.length) {
+    if (data.status !== "OK" || data.type !== "result" || !data.result?.length) {
       recordFailure("2gis");
       return null;
     }
     const route = data.result[0];
-    const distanceM = Number(route.total_distance) || 0;
-    const durationSec = Number(route.total_duration) || 0;
+    const distanceM = route?.total_distance ?? 0;
+    const durationSec = route?.total_duration ?? 0;
+    if (!Number.isFinite(distanceM) || distanceM <= 0 || !Number.isFinite(durationSec) || durationSec <= 0) {
+      recordFailure("2gis");
+      return null;
+    }
+    const hasTraffic = /^(с учетом пробок|with traffic(?: jams)?)$/.test(
+      String(route.algorithm ?? "").toLowerCase().replace(/ё/g, "е").trim().replace(/\s+/g, " "),
+    );
     // R5.1: parse maneuvers[].outcoming_path.geometry[].selection LINESTRING
     // (same as src/lib/routing/chain.ts). Normalise to array — 2ГИС может
     // отдать как один объект, так и массив путей под одним манёвром.
@@ -296,8 +306,8 @@ async function route2Gis(
             distanceM: Math.round(perDist * 100) / 100,
             durationSec: Math.round(perDur * 100) / 100,
             planSpeedKmh: perDur > 0 ? Math.round((perDist / perDur) * 3.6 * 10) / 10 : undefined,
-            trafficSpeedKmh: perDur > 0 ? Math.round((perDist / perDur) * 3.6 * 10) / 10 : undefined,
-            trafficSource: "2gis",
+            trafficSpeedKmh: hasTraffic && perDur > 0 ? Math.round((perDist / perDur) * 3.6 * 10) / 10 : undefined,
+            trafficSource: hasTraffic ? "2gis" : undefined,
           });
         }
       }
@@ -308,8 +318,8 @@ async function route2Gis(
       distanceM,
       durationSec,
       segments,
-      trafficFetched: true,
-      trafficUtc: new Date().toISOString(),
+      trafficFetched: hasTraffic,
+      trafficUtc: hasTraffic ? new Date().toISOString() : undefined,
     };
   } catch {
     recordFailure("2gis");

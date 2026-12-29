@@ -566,16 +566,16 @@ async function processOneJob(job: JobWithPoints, parentRequestId: string) {
         let distanceM = 0;
         let durationSec = 0;
         let legDirectM = 0;
-        let anyTraffic = false;
+        let allTraffic = true;
         const providers = new Set<string>();
         const segments: RouteSegment[] = [];
         for (const leg of selected) {
           // v2.33.0: utc = момент начала leg (пробки 2ГИС на этот момент)
           const r = await routeRequest(leg.startLat, leg.startLon, leg.endLat, leg.endLon, leg.startMs ?? job.session.departAtMs);
-          if (!r) continue;
+          if (!r) { allTraffic = false; continue; }
           distanceM += r.distanceM;
           durationSec += r.durationSec;
-          anyTraffic = anyTraffic || !!r.trafficFetched;
+          allTraffic = allTraffic && !!r.trafficFetched;
           providers.add(r.provider);
           legDirectM += haversineM(leg.startLat, leg.startLon, leg.endLat, leg.endLon);
           if (Array.isArray(r.segments)) segments.push(...r.segments);
@@ -601,7 +601,7 @@ async function processOneJob(job: JobWithPoints, parentRequestId: string) {
           durationSec,
           polyline: [],
           segments,
-          trafficFetched: anyTraffic,
+          trafficFetched: allTraffic,
           legCount: selected.length,
           legDirectM: Math.round(legDirectM),
         };

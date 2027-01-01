@@ -58,9 +58,9 @@ export function useHealth() {
   return useQuery({
     queryKey: ["health"],
     queryFn: () => api.get<HealthResponse>("/health"),
-    refetchInterval: 30_000,
-    staleTime: 15_000,
-    retry: 1,
+    refetchInterval: 300_000,
+    staleTime: 120_000,
+    retry: false,
   });
 }
 
@@ -695,7 +695,8 @@ export function useAdminJobs(status?: string) {
       const qs = status ? `?status=${encodeURIComponent(status)}` : "";
       return api.get<AdminJobsResponse>(`/api/admin/jobs${qs}`);
     },
-    refetchInterval: 15_000,
+    refetchInterval: 60_000,
+    retry: false,
     staleTime: 10_000,
   });
 }

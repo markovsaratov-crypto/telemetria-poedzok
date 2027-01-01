@@ -30,7 +30,7 @@ import { useQueryClient, type QueryKey } from "@tanstack/react-query";
 
 // ——— §A3: интервалы опроса (константы с комментарием, не магические числа) ———
 /** Базовый интервал опроса (было 30 с: ×2 частота = ×2 фоновый расход квоты D1). */
-export const POLL_BASE_INTERVAL_MS = 60_000;
+export const POLL_BASE_INTERVAL_MS = 120_000;
 /** Множитель backoff при 429/5xx (каждая ошибка удваивает интервал). */
 export const POLL_BACKOFF_FACTOR = 2;
 /** Потолок backoff (5 мин — сервер в outage не должен поллиться чаще). */
@@ -87,6 +87,7 @@ export function reportPollFailure(status: number, retryAfterMs?: number | null):
 
 /** Доклад об успехе (api-client после 2xx) — сброс backoff к базе. */
 export function reportPollSuccess(): void {
+  if (Date.now() - lastFailureAt < state.intervalMs) return;
   if (state.intervalMs !== POLL_BASE_INTERVAL_MS) {
     state.intervalMs = POLL_BASE_INTERVAL_MS;
     notify();
@@ -128,7 +129,7 @@ export function useSmartPollInterval(keys: readonly unknown[][]): number | false
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
         for (const key of parsed) {
-          qc.refetchQueries({ queryKey: key as QueryKey, type: "active" }).catch(() => {
+          qc.refetchQueries({ queryKey: key as QueryKey, type: "active", stale: true }, { cancelRefetch: false }).catch(() => {
             // рефоуч не критичен — таймер интервала всё равно жив
           });
         }

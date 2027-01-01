@@ -25,7 +25,7 @@ import {
 } from "lucide-react";
 import { useV4Tipbox, bindTips } from "./use-v4-tipbox";
 import { type PeriodKey } from "@/lib/v4-utils";
-import { useSessionsStatsBatch, useReverseGeocode, type SessionsQuery } from "@/lib/hooks";
+import { useReverseGeocode, type SessionsQuery } from "@/lib/hooks";
 import { useTrips } from "@/lib/trip-hooks";
 import { fmtMonthShort } from "@/lib/format";
 import type { SessionListItem, TripListItem } from "@/lib/api-client";
@@ -223,16 +223,6 @@ export function TelematikaLayout(props: LayoutProps) {
           sessionIds: Array.isArray(t.sessionIds) ? t.sessionIds : [],
         })),
     [trips.data]
-  );
-
-  // v2.43.0 (CR-L, R2): прогрев статов — по ПЕРВОЙ записи каждой поездки
-  // (реальный session UUID из sessionIds). Тот же ключ ["stats-batch", ids],
-  // что агрегат «Аналитики»: выбор поездки в dropdown → статы уже в кэше,
-  // агрегат стартует без холодного шторма поштучных запросов.
-  useSessionsStatsBatch(
-    tripsList
-      .map((p) => p.sessionIds[0] ?? "")
-      .filter((v) => v.length > 0)
   );
 
   React.useEffect(() => setMounted(true), []);

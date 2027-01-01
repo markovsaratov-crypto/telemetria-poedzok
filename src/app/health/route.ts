@@ -15,6 +15,7 @@ import { circuitStatus } from "@/lib/routing/circuit-breaker";
 import { getRateLimiterStats } from "@/lib/rate-limit";
 // v2.11.0 (АУДИТ C-20): worker — реальная живость in-process-ворчера,
 // раньше был захардкожен "ok" (спека §4.8 требовала честный статус)
+import { gatewayTickOk } from "@/lib/worker-health";
 import { getWorkerRuntime } from "@/lib/worker-runtime";
 // v2.42.0 («Вариант 1»): состояние слоя TripCalc (снапшоты расчётов >24 ч) —
 // честная видимость «шлюз ещё не задеплоен» (tableOk=false, 403) без деградации
@@ -66,7 +67,7 @@ export async function GET(request: NextRequest) {
   }
   // v2.11.0 (C-20): worker запущен и не в shutdown → ok; не запущен → degraded
   const rt = getWorkerRuntime();
-  const workerStatus: "ok" | "degraded" = rt && !rt.shuttingDown ? "ok" : "degraded";
+  const workerStatus: "ok" | "degraded" = (rt && !rt.shuttingDown) || await gatewayTickOk() ? "ok" : "degraded";
   // v2.42.0: не фатально (путь v2.41.0 полностью корректен) — только
   // наблюдаемость + гейдж для мониторинга
   const tc = tripCalcStatus();

@@ -980,7 +980,7 @@ PlanDuration = trafficJob.result.durationSec (секунды)
 
 > **v2.33.0 (требование владельца): план = оценка 2ГИС на МОМЕНТ СТАРТА.**
 > Воркер передаёт в запрос 2ГИС параметр `utc` (Unix-сек, официальный параметр
-> /carrouting/6.0.0: «дата и время, на которые производится расчёт маршрута»):
+> /routing/7.0.0/global: «дата и время, на которые производится расчёт маршрута»):
 > время старта маршрутизируемого участка (поездка/запись/leg — соответствующие
 > поля прокидываются в worker-runtime). 2ГИС строит маршрут и считает время по
 > статистике пробок на этот момент. Телеметрия не знает пункт назначения до
@@ -2503,7 +2503,7 @@ function isPlausiblePoint(points: GpsPoint[], i: number): boolean {
 
 ### 13.1. 2ГИС carrouting 6.0.0
 
-Primary провайдер. API endpoint: https://catalog.api.2gis.ru/carrouting/6.0.0/global?key=API_KEY (устаревший `routing.api.2gis.ru` выведен из эксплуатации — код использует `catalog.api.2gis.ru`, см. `src/lib/routing/chain.ts`). Параметры: points (start/end; POST-тело JSON), `utc` (Unix-сек; v2.33.0 — время старта маршрутизируемого участка: «дата и время, на которые производится расчёт маршрута»; прошлое → статистика пробок, отсутствует → текущие пробки). Возвращает: `total_distance`, `total_duration` (с пробками), `algorithm` («с учётом пробок» / «with traffic jams»), `maneuvers[]` с `outcoming_path[].geometry` (LINESTRING). Таймаут: 15 секунд. Требует TWO_GIS_API_KEY.
+Primary провайдер. API endpoint: https://routing.api.2gis.com/routing/7.0.0/global?key=API_KEY (см. `src/lib/routing/2gis-v7.ts`). Параметры: points (start/end, type: stop), transport: driving, output: detailed, route_mode: fastest, traffic_mode: statistics (с utc) или jam (без utc), `utc` (Unix-сек; v2.33.0 — время старта маршрутизируемого участка: «дата и время, на которые производится расчёт маршрута»; прошлое → статистика пробок, отсутствует → текущие пробки). Возвращает: `total_distance`, `total_duration` (с пробками, только если подтверждено полем algorithm), `algorithm` («с учётом пробок» / «with traffic jams»), `maneuvers[]` с `outcoming_path[].geometry` (LINESTRING). Таймаут: 15 секунд. Требует TWO_GIS_API_KEY.
 
 ### 13.2. OSRM Demo Server
 

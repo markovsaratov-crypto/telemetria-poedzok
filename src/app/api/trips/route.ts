@@ -73,6 +73,7 @@ export async function GET(request: NextRequest) {
       sessionIds: t.sessionIds,
       interFragmentGapSec: t.interFragmentGapSec,
       // кэш-агрегаты карточки (null = ещё не посчитано)
+      statsComputedAt: t.statsComputedAt,
       distanceM: t.distanceM,
       activeDurationSec: t.activeDurationSec,
       durationSec: t.spanEnd && t.spanStart

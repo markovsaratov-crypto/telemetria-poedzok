@@ -26,11 +26,11 @@
 "use client";
 
 import * as React from "react";
-import { useQueryClient } from "@tanstack/react-query"; // v2.39.0 (§A5): prefetch статов при hover
+import { savedTrip } from "@/lib/saved-trip";
 import { ZipImport } from "@/components/zip-import";
 import { useSessions, useSessionStats, useSessionsStatsBatch, isStatsBatchCovered, useReverseGeocode, SESSION_STATUS_RU, type SessionStats } from "@/lib/hooks";
-import { api, type SessionListItem } from "@/lib/api-client"; // v2.39.0 (§A5): api — prefetch trip-stats
-import { useTrips, useTripsStatsBatch, useTripStats, useDeleteTrip } from "@/lib/trip-hooks"; // v2.26.0: ПОЕЗДКИ сервера; v2.30.0: удаление
+import type { SessionListItem } from "@/lib/api-client"; // v2.39.0 (§A5): api — prefetch trip-stats
+import { useTrips, useTripStats, useDeleteTrip } from "@/lib/trip-hooks"; // v2.26.0: ПОЕЗДКИ сервера; v2.30.0: удаление
 import { ShareButton } from "@/components/v4/share-button"; // v2.38.1 (ревью F22): вход в share-фичу
 import { ecoCls, ecoBandLabel, ecoBadgeTip } from "@/lib/v4-utils";
 import { fmtSecFull, fmtDurMin, fmtNumber, pluralRu } from "@/lib/format";
@@ -134,7 +134,7 @@ export function TripsView({
 
   const ref = React.useRef<HTMLDivElement>(null);
   const [openId, setOpenId] = React.useState<string | null>(null);
-  const sessions = useSessions({ limit: 50 }, { enabled: !serverTripsActive });
+  const sessions = useSessions({ limit: 50 }, { enabled: !tripsQ.isPending && !serverTripsActive });
   // v2.28.0: биндим тултипы ПОСЛЕ КАЖДОГО рендера (как в telematika-layout):
   // bindTips идемпотентен (__v4TipBound), а тело карточки дорисовывается
   // после прихода per-trip статов — которых нет в deps. Со старыми deps
@@ -490,8 +490,8 @@ function TripsSummary({
 // получают CSS content-visibility:auto + contain-intrinsic-size — браузер
 // пропускает layout/paint карточек вне вьюпорта (INP/LCP на мобильных).
 // Константы §A5 (окно/шаг/запас прогрева скролла):
-const TRIPS_WINDOW_INITIAL = 50; // первые N карточек списка
-const TRIPS_WINDOW_STEP = 50; // дозагрузка порциями
+const TRIPS_WINDOW_INITIAL = 8; // первые N карточек списка
+const TRIPS_WINDOW_STEP = 8; // дозагрузка порциями
 const FRAGMENTS_WINDOW_INITIAL = 40; // строки-фрагменты раскрытой группы
 const FRAGMENTS_WINDOW_STEP = 40;
 const LOAD_MORE_ROOT_MARGIN = "600px"; // предзагрузка до появления в вьюпорте
@@ -1534,12 +1534,8 @@ function StaleTripsBanner({
 }
 
 // Сводка вкладки: ПОЕЗДКИ (сервер) · записи · км · «в поездках» · EcoScore · точки.
-// Статы — одним батчем (useTripsStatsBatch сеет per-trip кэш карточек).
 function TripSummaryServer({ trips }: { trips: import("@/lib/api-client").TripListItem[] }) {
-  const ids = React.useMemo(() => trips.map((t) => t.id), [trips]);
-  const batch = useTripsStatsBatch(ids);
-  const stats = batch.data?.stats ?? [];
-
+  const stats = trips.flatMap(savedTrip);
   const totalSessions = trips.reduce((s, t) => s + (t.sessionCount ?? 0), 0);
   const totalDistKm = stats.reduce((s, x) => s + (x.distance ?? 0), 0) / 1000;
   const totalActiveMin = stats.reduce((s, x) => s + (x.activeDurationSec ?? 0), 0) / 60;
@@ -1556,12 +1552,7 @@ function TripSummaryServer({ trips }: { trips: import("@/lib/api-client").TripLi
     }
   }
   const avgEco = ecoW > 0 ? Math.max(0, Math.min(100, Math.round(ecoWSum / ecoW))) : null;
-  // v2.43.1 (CR-M): missing (невидимые/удалённые поездки) тоже «учтены» —
-  // иначе сводка навечно висела в «считаем сводку…», если хоть одна поездка
-  // списка недоступна батчу (изоляция скоупа, retire-движок шлюза).
-  const accounted = stats.length + (batch.data?.missing?.length ?? 0);
-  const computing = accounted < trips.length;
-
+  const pending = trips.length - stats.length;
   return (
     <div className="card tsum">
       <div className="tsum-main">
@@ -1583,7 +1574,7 @@ function TripSummaryServer({ trips }: { trips: import("@/lib/api-client").TripLi
                 month: "short",
               })
             : "—"}
-          {computing ? " · считаем сводку…" : ""}
+          {pending ? ` · итоги по ${stats.length} из ${trips.length}, ожидают расчёта: ${pending}` : ""}
         </span>
       </div>
       <div className="tsum-stats">
@@ -1618,23 +1609,10 @@ function TripEntryCard({
   isOpen: boolean;
   onToggle: () => void;
 }) {
-  const stats = useTripStats(trip.id, { live: trip.status === "recording" });
+  const stats = useTripStats(trip.id, { enabled: isOpen || trip.status === "recording", live: trip.status === "recording" });
   const st = stats.data ?? null;
   const dest = useReverseGeocode(trip.endLat ?? null, trip.endLon ?? null);
   const destShort = dest.data?.short ?? null;
-  const qc = useQueryClient();
-  // v2.39.0 (§A5): prefetch ДАННЫХ поездки при hover/touchstart — статы
-  // оказываются в кэше react-query к моменту раскрытия карточки (страниц
-  // поездок в SPA нет — router.prefetch неприменим; кэш запросов — тот же
-  // эффект без задержки раскрытия). Идемпотентно: prefetchQuery не дублирует
-  // летящие запросы.
-  const prefetchTripStats = React.useCallback(() => {
-    void qc.prefetchQuery({
-      queryKey: ["trip-stats", trip.id],
-      queryFn: () => api.get(`/api/trips/${trip.id}`),
-    }).catch(() => {});
-  }, [qc, trip.id]);
-
   const start = new Date(trip.spanStart);
   const dd = String(start.getDate()).padStart(2, "0");
   const months = ["ЯНВ", "ФЕВ", "МАР", "АПР", "МАЙ", "ИЮН", "ИЮЛ", "АВГ", "СЕН", "ОКТ", "НОЯ", "ДЕК"];
@@ -1642,16 +1620,16 @@ function TripEntryCard({
   const hh = String(start.getHours()).padStart(2, "0");
   const mm = String(start.getMinutes()).padStart(2, "0");
 
-  const distKm = st ? st.distance / 1000 : null;
-  const durMin = st ? st.duration / 60 : null;
+  const summary = st ?? savedTrip(trip)[0];
+  const distKm = summary ? summary.distance / 1000 : null;
   const points = st?.pointCount ?? trip.pointCountActual ?? 0;
-  const noMovement = st != null && distKm != null && distKm <= 0;
+  const noMovement = summary != null && distKm != null && distKm <= 0;
   const sub =
-    st == null
+    summary == null
       ? `${trip.sessionCount} ${pluralRu(trip.sessionCount, ["запись", "записи", "записей"])} · считаем…`
       : noMovement
         ? `${fmtNumber(points)} ${pluralRu(points, ["точка", "точки", "точек"])} · нет данных о движении`
-        : `${(distKm ?? 0).toFixed(1).replace(".", ",")} км · ${fmtDurMin((st.activeDurationSec ?? 0) / 60)} · ${fmtNumber(points)} ${pluralRu(points, ["точка", "точки", "точек"])}`;
+        : `${(distKm ?? 0).toFixed(1).replace(".", ",")} км · ${fmtDurMin((summary.activeDurationSec ?? 0) / 60)} · ${fmtNumber(points)} ${pluralRu(points, ["точка", "точки", "точек"])}`;
 
   const title =
     destShort != null ? (
@@ -1683,8 +1661,6 @@ function TripEntryCard({
       <div
         className="trip-head"
         onClick={onToggle}
-        onPointerEnter={prefetchTripStats} /* v2.39.0 (§A5): prefetch статов при наведении */
-        onTouchStart={prefetchTripStats} /* (touch — предварительная загрузка до тапа) */
         role="button"
         tabIndex={0}
         onKeyDown={(e) => {
@@ -1750,7 +1726,7 @@ function TripEntryCard({
         </div>
         <i className="chev">›</i>
       </div>
-      {isOpen ? <TripEntryBody trip={trip} st={st} /> : null}
+      {isOpen && stats.isError && !st ? <button type="button" onClick={() => void stats.refetch()}>Повторить загрузку поездки</button> : isOpen ? <TripEntryBody trip={trip} st={st} /> : null}
     </div>
   );
 }

@@ -25,7 +25,7 @@ import { AdminViewV4 } from "@/components/v4/admin-view-v4";
 export function AppRoot() {
   const auth = useAuth();
   const queryClient = useQueryClient();
-  const [tab, setTab] = React.useState<V4Tab>("analytics");
+  const [tab, setTab] = React.useState<V4Tab>("trips");
   const [period, setPeriod] = React.useState<Period>("today");
   // v2.10.0 R1: real session UUID (was: mock "t1".."t8").
   const [selectedSessionId, setSelectedSessionId] = React.useState<string | null>(null);
@@ -39,7 +39,7 @@ export function AppRoot() {
   // объект — синхрон с первой секунды. Раньше выбиралась последняя запись-
   // фрагмент: после включения серверной склейки это был «кусочек» (2 мин из
   // 30-минутной поездки). Тот же queryKey, что вкладка «Поездки» — один запрос.
-  const trips = useTrips({ limit: 50 });
+  const trips = useTrips({ limit: 50 }, auth.data?.authenticated === true);
 
   // v2.10.0 R1: Auto-select first trip on first mount (when trips loaded and nothing selected).
   const autoSelectedRef = React.useRef(false);

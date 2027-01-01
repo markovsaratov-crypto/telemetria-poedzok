@@ -25,16 +25,17 @@ interface TripsBatchResponse {
   disabled?: boolean;
 }
 
-export function useTrips(params?: { limit?: number }) {
+export function useTrips(params?: { limit?: number }, enabled = true) {
   // v2.39.0 (§A3): смарт-интервал (база 60 с — квота D1 живёт дольше; полная
   // пауза при hidden, backoff ×2 при 429/5xx; логика запроса прежняя)
   const poll = useSmartPollInterval([["trips", "list", params?.limit ?? 50]]);
   return useQuery<TripsListResponse>({
+    enabled,
     queryKey: ["trips", "list", params?.limit ?? 50],
     queryFn: () => api.get<TripsListResponse>("/api/trips", { limit: params?.limit ?? 50 }),
     staleTime: 30_000, // живое обновление вкладки — смарт-опрос (§A3)
     refetchInterval: poll,
-    retry: 1,
+    retry: false,
   });
 }
 
@@ -55,9 +56,10 @@ export async function fetchTripsStatsBatch(ids: string[]): Promise<TripsBatchRes
   for (let i = 0; i < uniq.length; i += TRIPS_BATCH_MAX_IDS) {
     chunks.push(uniq.slice(i, i + TRIPS_BATCH_MAX_IDS));
   }
-  const parts = await Promise.all(
-    chunks.map((c) => api.get<TripsBatchResponse>("/api/trips/batch", { ids: c.join(",") }))
-  );
+  const parts: TripsBatchResponse[] = [];
+  for (const chunk of chunks) {
+    parts.push(await api.get<TripsBatchResponse>("/api/trips/batch", { ids: chunk.join(",") }));
+  }
   return {
     stats: parts.flatMap((p) => p.stats ?? []),
     missing: parts.flatMap((p) => p.missing ?? []),
@@ -83,21 +85,21 @@ export function useTripsStatsBatch(ids: string[]) {
     },
     enabled: ids.length > 0,
     staleTime: 30_000, // TTL сервера
-    retry: 1,
+    retry: false,
   });
 }
 
-export function useTripStats(id: string | null, opts?: { live?: boolean }) {
+export function useTripStats(id: string | null, opts?: { live?: boolean; enabled?: boolean }) {
   return useQuery<TripStats | null>({
     queryKey: ["trip-stats", id],
     queryFn: () => {
       if (!id) return null;
       return api.get<TripStats>(`/api/trips/${id}`);
     },
-    enabled: !!id,
+    enabled: !!id && opts?.enabled !== false,
     staleTime: opts?.live ? 15_000 : 60_000, // идущая поездка — как записи (Ф2)
     refetchInterval: opts?.live ? 15_000 : undefined,
-    retry: 1,
+    retry: false,
   });
 }
 

@@ -802,7 +802,7 @@ CORS разрешён только для same-origin запросов. Для �
 
 ### 12.1. 2ГИС carrouting 6.0.0
 
-Primary провайдер. API: `https://catalog.api.2gis.ru/carrouting/6.0.0` (актуальный хост; устаревший `routing.api.2gis.ru` выведен из эксплуатации — см. `src/lib/routing/chain.ts`). Требует `TWO_GIS_API_KEY`. Возвращает: геометрию маршрута (maneuvers → outcoming_path.geometry LINESTRING), total_distance/total_duration (с пробками), algorithm («с учётом пробок»). Сегменты нормализуются в `chain.ts`: `{lat, lon, distanceM, durationSec, planSpeedKmh, trafficSpeedKmh, trafficSource}` — дистанция/время манёврного пути распределяются по координатам пропорционально (топология `nextSegmentIds` НЕ запрашивается — нужна только HMM §17.2, не задействован; v2.38.2, F70: ранние редакции ошибочно приписывали её ответу 2ГИС, см. §16 методологии). Таймаут: 8 секунд.
+Primary провайдер. API: `https://routing.api.2gis.com/routing/7.0.0/global`. Требует `TWO_GIS_API_KEY`. Возвращает: геометрию маршрута (maneuvers → outcoming_path.geometry LINESTRING), total_distance/total_duration (с пробками), algorithm («с учётом пробок»). Сегменты нормализуются в `chain.ts`: `{lat, lon, distanceM, durationSec, planSpeedKmh, trafficSpeedKmh, trafficSource}` — дистанция/время манёврного пути распределяются по координатам пропорционально (топология `nextSegmentIds` НЕ запрашивается — нужна только HMM §17.2, не задействован; v2.38.2, F70: ранние редакции ошибочно приписывали её ответу 2ГИС, см. §16 методологии). Таймаут: 8 секунд.
 
 ### 12.2. OSRM Demo Server
 

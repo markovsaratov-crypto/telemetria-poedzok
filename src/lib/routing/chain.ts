@@ -1,8 +1,9 @@
 // src/lib/routing/chain.ts — 3-уровневая цепочка маршрутизации (§3.2):
-// 1) 2ГИС carrouting 6.0.0 (primary, traffic-aware)
+// 1) 2ГИС Routing API 7.0.0 (primary, traffic-aware)
 // 2) OSRM demo server (fallback, без пробок)
 // 3) Гаверсинус 40 км/ч (last resort)
 import { env } from "../env";
+import { routingV7Url, routingV7Body, routingV7Result, routingV7HasTraffic } from "./2gis-v7";
 import { getSettingSync } from "../settings";
 import { logger } from "../logger";
 import { checkCircuit, recordFailure, recordSuccess } from "./circuit-breaker";
@@ -35,6 +36,7 @@ export interface RouteResult {
   polyline: [number, number][];
   segments: RouteSegment[];
   cached?: boolean;
+  trafficMode?: string;
   trafficFetched?: boolean;
   trafficUtc?: string;
   // P1-7: план-фактные поля результата (§6.1/§6.4 методологии)
@@ -63,27 +65,10 @@ async function route2Gis(
     return null;
   }
   try {
-    // 2ГИС API: catalog.api.2gis.ru works globally (routing.api.2gis.ru is dead).
-    // Optional Cloudflare Worker proxy for Russian edge routing.
     const proxyUrl = getSettingSync("TWO_GIS_PROXY_URL") || process.env.TWO_GIS_PROXY_URL || "";
-    const baseUrl = proxyUrl || "https://catalog.api.2gis.ru";
-    const apiUrl = `${baseUrl}/carrouting/6.0.0/global?key=${key}`;
-    // v2.33.0 (требование владельца): utc — «Дата и время, на которые производится
-    // расчёт маршрута» (Unix-сек, см. справочник 2ГИС /carrouting/6.0.0). Без него
-    // 2ГИС считает пробки на МОМЕНТ ЗАПРОСА, а джоб исполняется после закрытия
-    // поездки. Передаём время старта маршрутизируемого участка: прошлое время →
-    // 2ГИС строит план по статистике пробок на этот момент («ожидаемое на момент
-    // старта»). Телеметрия не знает пункт назначения до конца поездки — другого
-    // способа получить план «на момент старта» нет.
-    const body: Record<string, unknown> = {
-      points: [
-        { lat: startLat, lon: startLon },
-        { lat: endLat, lon: endLon },
-      ],
-    };
-    if (departAtMs != null && Number.isFinite(departAtMs) && departAtMs > 0) {
-      body.utc = Math.floor(departAtMs / 1000);
-    }
+    const apiUrl = routingV7Url(key, proxyUrl);
+    // Время старта → статистика пробок, НЕ фактические исторические пробки.
+    const body = routingV7Body(startLat, startLon, endLat, endLon, departAtMs);
     const res = await fetch(apiUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -95,19 +80,15 @@ async function route2Gis(
       logger.warn("2ГИС non-ok", { status: res.status });
       return null;
     }
-    const data = await res.json();
-    if (!data.result || !data.result.length) {
+    const route = routingV7Result(await res.json());
+    if (!route) {
       recordFailure("2gis");
+      logger.warn("2ГИС invalid routing response", { provider: "2gis" });
       return null;
     }
-    const route = data.result[0];
-    // 2ГИС returns total_distance and total_duration directly (not in legs[])
-    const distanceM = route.total_distance || 0;
-    const durationSec = route.total_duration || 0;
-    // v2.33.0: честный детектор трафика. 2ГИС возвращает algorithm РУССКИМ текстом
-    // («с учётом пробок») — поиск английского "traffic" (было) всегда давал false;
-    // поле не использовалось, теперь им честно помечаем trafficFetched.
-    const hasTraffic = /пробк|traffic/i.test(String(route.algorithm || ""));
+    const distanceM = route.total_distance;
+    const durationSec = route.total_duration;
+    const hasTraffic = routingV7HasTraffic(route.algorithm);
 
     // Extract polyline from maneuvers
     // P1-7: per-segment дистанция/время — манёвр содержит outcoming_path {distance, duration, geometry[]};
@@ -137,8 +118,8 @@ async function route2Gis(
             // Parse LINESTRING(lon1 lat1, lon2 lat2, ...)
             const coords = g.selection.replace("LINESTRING(", "").replace(")", "").split(",");
             for (const c of coords) {
-              const [lon, lat] = c.trim().split(" ").map(Number);
-              if (!isNaN(lat) && !isNaN(lon)) {
+              const [lon, lat] = c.trim().split(/\s+/).map(Number);
+              if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
                 pathCoords.push([lat, lon]);
               }
             }
@@ -156,8 +137,8 @@ async function route2Gis(
             distanceM: Math.round(perDist * 100) / 100,
             durationSec: Math.round(perDur * 100) / 100,
             planSpeedKmh: perDur > 0 ? Math.round((perDist / perDur) * 3.6 * 10) / 10 : undefined,
-            trafficSpeedKmh: perDur > 0 ? Math.round((perDist / perDur) * 3.6 * 10) / 10 : undefined,
-            trafficSource: "2gis",
+            trafficSpeedKmh: hasTraffic && perDur > 0 ? Math.round((perDist / perDur) * 3.6 * 10) / 10 : undefined,
+            trafficSource: hasTraffic ? "2gis" : undefined,
             trafficUtc: undefined,
           });
         }
@@ -171,7 +152,8 @@ async function route2Gis(
       polyline,
       segments,
       trafficFetched: hasTraffic,
-      trafficUtc: new Date().toISOString(),
+      trafficMode: hasTraffic ? body.traffic_mode : undefined,
+      trafficUtc: hasTraffic ? new Date(body.utc != null ? body.utc * 1000 : Date.now()).toISOString() : undefined,
       // v2.33.0: план = оценка 2ГИС (маршрут по дорогам, время с пробками на
       // момент старта — utc в запросе). Свободный поток 2ГИС отдельно не отдаёт,
       // его справочная оценка (гаверсинус/40) считается в planFactFromJobResult
@@ -179,12 +161,12 @@ async function route2Gis(
       // (route-comparison) всегда падали на базовую 40 км/ч.
       planDistanceM: distanceM,
       planDurationSec: durationSec,
-      trafficDistanceM: distanceM,
-      trafficDurationSec: durationSec,
+      trafficDistanceM: hasTraffic ? distanceM : null,
+      trafficDurationSec: hasTraffic ? durationSec : null,
     };
   } catch (err) {
     recordFailure("2gis");
-    logger.warn("2ГИС error", { error: err instanceof Error ? err.message : String(err) });
+    logger.warn("2ГИС error", { error: err instanceof Error ? err.name : "unknown" });
     return null;
   }
 }

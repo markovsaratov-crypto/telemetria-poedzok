@@ -311,6 +311,7 @@ export interface SessionDetail extends SessionListItem {
 // рендерятся из /api/trips + /api/trips/batch (зеркально записям).
 
 export interface TripListItem {
+  statsComputedAt?: string | null;
   id: string;
   deviceId: string;
   status: "recording" | "completed" | string;

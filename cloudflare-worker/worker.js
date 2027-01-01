@@ -1,6 +1,6 @@
 // Cloudflare Worker: 2GIS API Proxy
 // Проксирует запросы к 2ГИС routing API через российский edge-сервер Cloudflare.
-// Решает проблему: Render (EU) не может достучаться до routing.api.2gis.ru.
+// Решает проблему: Render (EU) не может достучаться до routing.api.2gis.com.
 //
 // Развертывание:
 // 1. Зарегистрируйся на https://dash.cloudflare.com (бесплатно, без карты)
@@ -67,7 +67,7 @@ async function handleRequest(request) {
     const body = await request.text();
 
     // Проксируем к 2ГИС API
-    const twoGisUrl = `https://routing.api.2gis.ru/carrouting/6.0.0/global?key=${key}`;
+    const twoGisUrl = `https://routing.api.2gis.com/routing/7.0.0/global?key=${encodeURIComponent(key)}`;
     const twoGisRes = await fetch(twoGisUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -83,9 +83,9 @@ async function handleRequest(request) {
         "Access-Control-Allow-Origin": "*",
       },
     });
-  } catch (err) {
+  } catch {
     return new Response(
-      JSON.stringify({ error: "Proxy error", message: err instanceof Error ? err.message : String(err) }),
+      JSON.stringify({ error: "Proxy error" }),
       {
         status: 502,
         headers: {

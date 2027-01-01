@@ -2297,6 +2297,7 @@ async function fmInterceptQuery(env, sql, params) {
 
 // v2.38.2 (линт): воркер вынесен в именованную переменную ДО export default
 // (import/no-anonymous-default-export) — поведение идентично module-syntax.
+import { idleTick } from "./queue-state.js";
 const worker = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -2311,7 +2312,7 @@ const worker = {
       // v2.42.0: + TripCalc в ALLOWED_TABLES + CREATE_TRIPCALC_RE.
       // v3 (CR-C): gateway v3 — двойной секрет + схлопывание кронов + FM +
       // adopt/merge (полный список — шапка файла / docs/OPERATIONS.md §13).
-      return json({ ok: true, gateway: "d1", db: env.DB ? "bound" : "missing-binding", version: "2.49.0" });
+      return json({ ok: true, gateway: "d1", db: env.DB ? "bound" : "missing-binding", version: "3.0.0" });
     }
 
     // v2.39.1 (§B1): edge-инжест — ДО гейта X-Gateway-Secret: канал имеет
@@ -2570,10 +2571,12 @@ const worker = {
     // v3 (CR-C F1): копия массива — ниже пушим в неё свёрнутые 5-минутные
     // джобы (значения в CRON_SCHEDULES_BY_NORM общие, мутировать нельзя).
     const jobs = [...(CRON_SCHEDULES_BY_NORM.get(normalizeCron(controller.cron)) ?? [])];
-    if (jobs.includes("tick") && new Date().getUTCMinutes() % 5 === 0) {
+    const minute = new Date(controller.scheduledTime ?? Date.now()).getUTCMinutes();
+    const idle = jobs.includes("tick") && await idleTick(env.DB, minute);
+    if (jobs.includes("tick") && minute % 5 === 0) {
       jobs.push("finalize-sessions", "alerts", "turso-migrate");
     }
-    if (jobs.includes("tick")) {
+    if (jobs.includes("tick") && !idle) {
       try {
         const fmOut = await fmEngineTick(env);
         console.log(JSON.stringify({ level: "info", msg: "fm engine tick", today: fmOut.todayRows, froze: fmOut.froze, refresh7d: fmOut.refresh7d, tsw: fmOut.tsw, backupReaped: fmOut.backupReaped, adopted: fmOut.adopted, merged: fmOut.merged, retired: fmOut.retired, silentAudits: fmOut.silentAudits, dayAudit: fmOut.dayAudit, resyncStatsV3: fmOut.resyncStatsV3 })); // v3.6: +dayAudit/+resyncStatsV3
@@ -2604,6 +2607,7 @@ const worker = {
               });
             }
           } else {
+            if (idle && job === "tick") { results.tick = { skipped: "idle" }; continue; }
             const path = CRON_APP_PATHS[job];
             const timeout = LONG_CRON_JOBS.has(job) ? CRON_BACKUP_TIMEOUT_MS : 60_000;
             const r = await callAppCron(env, path, timeout);

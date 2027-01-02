@@ -1,4 +1,5 @@
 // src/lib/worker-runtime.ts — In-process Worker (runs inside Next.js via instrumentation.ts).
+import { routeOverlap } from "./route-overlap";
 import pLimit from "p-limit";
 import { libsql, toCamel, isD1QuotaError } from "./db"; // v2.16.0: toCamel — единая реализация (была локальная копия); v2.40.5: isD1QuotaError — квотный breaker M-6
 import { env } from "./env";
@@ -613,6 +614,7 @@ async function processOneJob(job: JobWithPoints, parentRequestId: string) {
       // v2.38.2 (F61): гонка с таймаутом БЕЗ утечки таймера (см. withTimeout)
       const result = await withTimeout(routeAllLegs(), MULTI_TIMEOUT_MS, "routeRequest multi-leg timeout 45s");
       // v2.38.1 (ревью F7): §10.0 routeHash/topologyHash для сессионного джоба
+      Object.assign(result, { geometryOverlap: result.provider === "2gis" ? routeOverlap(points, result.segments) : null });
       const applied = await withRouteHash(job, result);
       await completeJob(job.id, "completed", applied.result, null, job.attempts, requestId, applied.routeHashInfo);
       return;
@@ -625,6 +627,7 @@ async function processOneJob(job: JobWithPoints, parentRequestId: string) {
     // v2.38.2 (F61): гонка с таймаутом БЕЗ утечки таймера (см. withTimeout)
     const result = await withTimeout(routeRequest(routeStart.lat, routeStart.lon, routeEnd.lat, routeEnd.lon, departAtMs), 15000, "routeRequest timeout 15s");
     // v2.38.1 (ревью F7): §10.0 routeHash/topologyHash для сессионного джоба
+    Object.assign(result, { geometryOverlap: result.provider === "2gis" ? routeOverlap(points, result.segments) : null });
     const applied = await withRouteHash(job, result);
     await completeJob(job.id, "completed", applied.result, null, job.attempts, requestId, applied.routeHashInfo);
   } catch (err) {

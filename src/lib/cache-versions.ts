@@ -37,7 +37,7 @@ export const CACHE_PIPELINE_VERSIONS: Record<SessionCacheField, number> = {
   //        (спайк-поезда скорости клампятся к подтверждённому геометрией
   //        потолку) + гео-фоллбек для записей без поля speed; sparse-гейт
   //        детектора движения (A3) шевелит movingTime/gapTime фантомных окон.
-  stats: 4,
+  stats: 5, // v4: exclude unobserved gaps and boundary-only intervals
   events: 1,
   track: 2,
 };

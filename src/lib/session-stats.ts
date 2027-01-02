@@ -21,7 +21,7 @@ import { env } from "./env"; // v2.25.0 (П.5): PLAN_MIN_COVERAGE — гейт �
 import { computeMethodologyMetrics, type EcoScoreBaselines, type MethodologyMetrics } from "./metrics-methodology";
 import { computeMovingTime, computeActiveTrip, type MethodologyPoint } from "./active-trip";
 import { avgSpeedMs, meanPointSpeedMs, maxSpeedMs, normalizeSessionSpeeds } from "./kpi";
-import { haversineM, plausibleIntervalM } from "./geo";
+import { haversineM, plausibleIntervalM, activeIntervalM } from "./geo";
 import { CACHE_PIPELINE_VERSIONS } from "./cache-versions"; // v2.41.0 (N-8): штамп конвейера в payload
 
 // P1-7: план-фактные отклонения и трафик-блок из результата ворчера (§6.3/§6.6/§6.7/§6.8 методологии)
@@ -84,11 +84,11 @@ function intervalInActiveLegs(
   const legs = activeTrip.legs;
   if (legs && legs.length > 0) {
     for (const l of legs) {
-      if (ts >= l.startTime && prevTs <= l.endTime) return true;
+      if (ts > l.startTime && prevTs < l.endTime) return true;
     }
     return false;
   }
-  return ts >= activeTrip.activeStartTime && prevTs <= activeTrip.activeEndTime;
+  return ts > activeTrip.activeStartTime && prevTs < activeTrip.activeEndTime;
 }
 
 // ——— v2.9.3: спидограмма — даунсемпл GPS-точек для графика скорость-время ———
@@ -300,7 +300,7 @@ export function computeSessionStats(
     // Distance: raw — по всем интервалам, active — только внутри АКТИВНЫХ LEGS
     // (v2.25.0 П.3: FIX-C1 дальше — долгая парковка внутри записи больше не
     // накручивает дистанцию; критерий пересечения интервалом окна leg тот же,
-    // что был для span: правая точка ≥ старта, левая ≤ финиша)
+    // что был для span: касание границы не считается движением внутри участка)
     // v2.40.7 (N-3): каждый интервал проходит фильтр телепортов ПЕРЕД любым
     // суммированием — v_impl = d/dt > 200 км/ч (§4.4/§11.6) означает, что
     // перемещение физически недостижимо за интервал: это GPS-глитч (позиция
@@ -318,7 +318,7 @@ export function computeSessionStats(
       if (dPlausible < d) teleportDistance += d - dPlausible;
       rawDistance += dPlausible;
       if (hasActive && intervalInActiveLegs(activeTrip, prev.timestamp, p.timestamp)) {
-        distance += dPlausible;
+        distance += activeIntervalM(dPlausible, motion.states[i - 1], prev, p);
       }
     }
 
@@ -488,40 +488,27 @@ export function planFactFromJobResult(
   // свободного потока — только для timeLostToTrafficSec.
   const distM = Number(plan.distanceM) || null;
   const durS = Number(plan.durationSec) || null;
-  const trafficFetched = !!plan.trafficFetched;
+  const trafficFetched = plan.trafficFetched === true;
   const planDistanceM = distM;
   const planDurationSec = durS;
   const trafficDurationSec = trafficFetched ? durS : null;
-  let timeLostToTrafficSec: number | null = null;
-
-  if (trafficFetched && durS && distM) {
-    // v2.33.0: timeLostToTrafficSec = «сколько пробки добавили к свободному
-    // потоку НА ТОМ ЖЕ МАРШРУТЕ»: свободный поток = плановая дистанция
-    // маршрута @ 40 км/ч (§3.2; мульти-leg — дистанция уже Σ маршрутов legs,
-    // см. processOneJob). Раньше базой была прямая старт→финиш (haversine) —
-    // извилистость маршрута (14,6 км дороги против 9,9 км прямой) целиком
-    // зачислялась в «пробки», а «планом» была та же прямая. План = время 2ГИС.
-    const freeFlowDur = Math.round((distM / 1000 / 40) * 3600);
-    timeLostToTrafficSec = durS - freeFlowDur; // §6.8
-  }
-
-  // v2.25.0 (П.5): ГЕЙТ СОПОСТАВИМОСТИ. План — это маршрут «откуда→куда» одной
-  // поездки; если фактическая запись устроена иначе (целый день с парковкой:
-  // план «дом→работа» 1,7 км при факте 36 км), отклонения времени/дистанции
-  // не имеют смысла («+558,7 мин перерасхода» при движении 50 мин). Покрытие
-  // < PLAN_MIN_COVERAGE → отклонения не отдаются, UI показывает «план не
-  // сопоставим с поездкой». Провайдер/дистанции остаются для информации.
+  // No paired free-flow run on the identical path: delay is unknown.
   const minCoverage = env().PLAN_MIN_COVERAGE;
   const coverage =
     planDistanceM != null && actualDistanceM > 500
       ? Math.min(1, planDistanceM / actualDistanceM)
       : null;
-  const comparable =
+  const lengthComparable =
     coverage == null
       ? // дистанция мала/плана нет — сравнение просто «по малому плану» допустимо
         // (джиттер-сессии с фактом < 500 м не получают ложного «перерасхода» гейтом)
         true
       : coverage >= minCoverage;
+  const comparable = lengthComparable && provider === "2gis" && trafficFetched &&
+    typeof plan.geometryOverlap === "number" && plan.geometryOverlap >= 0.85 &&
+    plan.geometryOverlap <= 1 && actualDistanceM >= 250 && planDistanceM != null &&
+    Math.abs(planDistanceM - actualDistanceM) <= actualDistanceM * 0.15 &&
+    planDurationSec != null && planDurationSec > 0;
 
   // v2.13.0 (Ф5): 2 знака после запятой (владелец: «должна иметь 2 знака»).
   const pct = (actual: number, planV: number) =>
@@ -547,12 +534,12 @@ export function planFactFromJobResult(
     planDurationSec, // само время плана остаётся (подпись «план 2ГИС …»), гейтятся только отклонения
     trafficFetched,
     trafficDurationSec,
-    timeLostToTrafficSec: timeLostToTrafficSec != null ? Math.round(timeLostToTrafficSec) : null,
+    timeLostToTrafficSec: null,
     durationDeviationPct: comparable && planDurationSec ? pct(actualDurationSec, planDurationSec) : null,
     distanceDeviationPct: comparable && planDistanceM ? pct(actualDistanceM, planDistanceM) : null,
     speedDeviationPct,
     planComparable: comparable,
-    planCoverage: coverage != null ? Math.round(coverage * 1000) / 1000 : null,
+    planCoverage: typeof plan.geometryOverlap === "number" ? Math.round(plan.geometryOverlap * 1000) / 1000 : null,
   };
 }
 

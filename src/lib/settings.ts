@@ -43,15 +43,11 @@ async function refreshCache(): Promise<void> {
   if (store.loading) return store.loading;
   store.loading = (async () => {
     try {
-      // v2.38.2 (F53): первый прогрев процесса — полный скан (прежняя
-      // семантика); каждый последующий TTL-тик — только ключи приложения.
-      const full = store.loadedAt === 0;
-      const res = full
-        ? await libsql.execute("SELECT key, value, updatedAt FROM Setting")
-        : await libsql.execute({
-            sql: `SELECT key, value, updatedAt FROM Setting WHERE key IN (${APP_SETTING_KEYS.map(() => "?").join(", ")})`,
-            args: [...APP_SETTING_KEYS] as never[],
-          });
+      // Cold starts need only the same three overrides as later refreshes.
+      const res = await libsql.execute({
+        sql: `SELECT key, value, updatedAt FROM Setting WHERE key IN (${APP_SETTING_KEYS.map(() => "?").join(", ")})`,
+        args: [...APP_SETTING_KEYS] as never[],
+      });
       const next = new Map<string, { value: string; updatedAt: number }>();
       for (const row of res.rows) {
         const r = row as Record<string, unknown>;

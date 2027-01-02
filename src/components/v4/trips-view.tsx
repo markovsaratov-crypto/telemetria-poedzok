@@ -29,8 +29,9 @@ import * as React from "react";
 import { savedTrip } from "@/lib/saved-trip";
 import { ZipImport } from "@/components/zip-import";
 import { useSessions, useSessionStats, useSessionsStatsBatch, isStatsBatchCovered, useReverseGeocode, SESSION_STATUS_RU, type SessionStats } from "@/lib/hooks";
-import type { SessionListItem } from "@/lib/api-client"; // v2.39.0 (§A5): api — prefetch trip-stats
-import { useTrips, useTripStats, useDeleteTrip } from "@/lib/trip-hooks"; // v2.26.0: ПОЕЗДКИ сервера; v2.30.0: удаление
+import { useQuery } from "@tanstack/react-query";
+import { api, type TripStats, type SessionListItem } from "@/lib/api-client"; // v2.39.0 (§A5): api — prefetch trip-stats
+import { useTrips, useDeleteTrip } from "@/lib/trip-hooks"; // v2.26.0: ПОЕЗДКИ сервера; v2.30.0: удаление
 import { ShareButton } from "@/components/v4/share-button"; // v2.38.1 (ревью F22): вход в share-фичу
 import { ecoCls, ecoBandLabel, ecoBadgeTip } from "@/lib/v4-utils";
 import { fmtSecFull, fmtDurMin, fmtNumber, pluralRu } from "@/lib/format";
@@ -1600,6 +1601,10 @@ function TripSummaryServer({ trips }: { trips: import("@/lib/api-client").TripLi
 }
 
 // Карточка ОДНОЙ поездки (серверной): адреса старта/финиша, N записей, план.
+type CardStats = Pick<TripStats, "pointCount" | "distance" | "duration" | "activeDurationSec" |
+  "movingTime" | "idleTime" | "gapTime" | "interFragmentGapSec" | "avgSpeed" |
+  "maxSpeed" | "route" | "fragments" | "drivingAssessment" | "methodology"> & { snapshot?: boolean };
+
 function TripEntryCard({
   trip,
   isOpen,
@@ -1609,7 +1614,21 @@ function TripEntryCard({
   isOpen: boolean;
   onToggle: () => void;
 }) {
-  const stats = useTripStats(trip.id, { enabled: isOpen || trip.status === "recording", live: trip.status === "recording" });
+  const live = trip.status === "recording";
+  const stats = useQuery({
+    queryKey: ["trip-stats", trip.id, "card", trip.statsComputedAt, trip.status],
+    queryFn: () => api.get<CardStats>(`/api/trips/${trip.id}?view=card`),
+    enabled: isOpen || live,
+    staleTime: live ? 15000 : 300000,
+    refetchInterval: live ? 15000 : false,
+    retry: false,
+  });
+  const assessment = useQuery({
+    queryKey: ["trip-stats", trip.id],
+    queryFn: () => api.get<TripStats>(`/api/trips/${trip.id}`),
+    enabled: false,
+    retry: false,
+  });
   const st = stats.data ?? null;
   const card = React.useRef<HTMLDivElement>(null);
   const [visible, setVisible] = React.useState(false);
@@ -1644,7 +1663,7 @@ function TripEntryCard({
       ? `${trip.sessionCount} ${pluralRu(trip.sessionCount, ["запись", "записи", "записей"])} · считаем…`
       : noMovement
         ? `${fmtNumber(points)} ${pluralRu(points, ["точка", "точки", "точек"])} · нет данных о движении`
-        : `${(distKm ?? 0).toFixed(1).replace(".", ",")} км · ${fmtDurMin((summary.activeDurationSec ?? 0) / 60)} в движении · ${fmtNumber(points)} ${pluralRu(points, ["точка", "точки", "точек"])}`;
+        : `${(distKm ?? 0).toFixed(1).replace(".", ",")} км · ${fmtDurMin((summary.activeDurationSec ?? 0) / 60)} в поездке · ${fmtNumber(points)} ${pluralRu(points, ["точка", "точки", "точек"])}`;
 
   const title =
     destShort != null ? (
@@ -1658,13 +1677,14 @@ function TripEntryCard({
       <span>{trip.deviceId}</span>
     );
 
-  const eco = st?.drivingAssessment?.smoothnessScore ?? null;
+  const extra = st?.snapshot && assessment.dataUpdatedAt >= Date.parse(trip.statsComputedAt ?? "") ? assessment.data : st;
+  const eco = extra?.drivingAssessment?.smoothnessScore ?? null;
   // v2.28.0: события этой поездки — в измеримую подсказку бейджа EcoScore
   const ecoCounts =
-    st?.methodology != null
+    extra?.methodology != null
       ? {
-          harshBraking: st.methodology.harshBrakingCount ?? null,
-          harshAccel: st.methodology.harshAccelCount ?? null,
+          harshBraking: extra.methodology.harshBrakingCount ?? null,
+          harshAccel: extra.methodology.harshAccelCount ?? null,
         }
       : undefined;
 
@@ -1716,11 +1736,11 @@ function TripEntryCard({
             ) : null}
           </div>
           <div className="t-sub">{sub}</div>
-          {st?.drivingAssessment?.quality === "low_reliability" ? (
+          {extra?.drivingAssessment?.quality === "low_reliability" ? (
             <div className="t-sub" role="status">Низкая достоверность GPS · данные сохранены, оценки не выставлены</div>
-          ) : st?.drivingAssessment?.trafficEfficiency ? (
+          ) : extra?.drivingAssessment?.trafficEfficiency ? (
             <div className="t-sub" title="Сравнение с оценкой времени с учётом пробок. Не оценка расхода топлива или безопасности.">
-              К дорожной обстановке: {st.drivingAssessment.trafficEfficiency.actualToExpected.toFixed(2)}× времени прогноза
+              К дорожной обстановке: {extra.drivingAssessment.trafficEfficiency.actualToExpected.toFixed(2)}× времени прогноза
             </div>
           ) : null}
         </div>
@@ -1742,6 +1762,11 @@ function TripEntryCard({
         </div>
         <i className="chev">›</i>
       </div>
+      {isOpen && st?.snapshot && !extra?.drivingAssessment && (
+        <button type="button" disabled={assessment.isFetching} onClick={() => void assessment.refetch()}>
+          {assessment.isFetching ? "Загрузка оценки…" : assessment.isError ? "Повторить загрузку оценки" : assessment.data ? "Обновить оценку плавности" : "Рассчитать плавность по GPS"}
+        </button>
+      )}
       {isOpen && (st ? <TripEntryBody trip={trip} st={st} /> : (
         <div className="trip-body">
           <div className="seg-total">
@@ -1766,7 +1791,7 @@ function TripEntryBody({
   st,
 }: {
   trip: import("@/lib/api-client").TripListItem;
-  st: import("@/lib/api-client").TripStats;
+  st: CardStats;
 }) {
   // «откуда → куда»: адреса первой/последней активной точки поездки (ТЗ §11 —
   // адрес старта теперь показывается, раньше — только финиш)
@@ -1793,6 +1818,8 @@ function TripEntryBody({
   const spanSec = st.duration;
   const pausesSec = st.interFragmentGapSec ?? 0;
   const r = st.route;
+  const source = r?.provider === "2gis" ? "2ГИС" : r?.provider === "haversine" ? "По прямой" : r?.provider?.toUpperCase();
+  const traffic = r?.provider === "2gis" && (r.trafficDurationSec ?? 0) > 0;
   // v2.38.1 (ревью F22): share-эндпоинт сессионный — для серверной Trip
   // (N записей) берём первую запись состава
   const shareSessionId = trip.sessionIds[0] ?? st.fragments?.[0]?.id ?? null;
@@ -1887,24 +1914,18 @@ function TripEntryBody({
           label="Разрывы"
         />
       </div>
-      {/* План-факт поездки (§9 ТЗ): ОДИН маршрут на всю поездку */}
-      {r && (r.planDurationSec != null || r.planDistanceM != null) ? (
-        <div className="seg-total" style={{ marginBottom: 10 }}>
-          <span>план:</span>
-          <b
-            style={{ fontWeight: 600 }}
-            data-tip={`План поездки | Оценка 2ГИС: маршрут по дорогам с пробками на момент старта${r.planCoverage != null ? ` · покрытие ${(r.planCoverage * 100).toFixed(0)}%` : ""}${r.planComparable === false ? " · слишком мало данных GPS — честное сравнение с фактом невозможно" : ""}`}
-          >
-            {r.planDurationSec != null ? `${fmtDurMin(r.planDurationSec / 60)}` : "—"}
-            {r.planDurationSec != null && st.activeDurationSec > 0 && r.planComparable !== false
-              ? ` / факт ${fmtDurMin(st.activeDurationSec / 60)} · ${
-                  st.activeDurationSec - r.planDurationSec >= 0 ? "+" : ""
-                }${fmtDurMin(Math.abs(st.activeDurationSec - r.planDurationSec) / 60)}`
-              : ""}
-            {r.planComparable === false ? " · план не сопоставим" : ""}
-          </b>
-        </div>
-      ) : null}
+      <div className="seg-total" style={{ marginBottom: 10 }}>
+        <span>{source ?? "Маршрут"} · {traffic ? "с учётом пробок по статистике" : "пробки не подтверждены"}</span>
+        <b>
+          {r?.planComparable === false ? (
+            <>План недоступен · покрытие {r.planCoverage == null ? "недостаточно" : Math.round(r.planCoverage * 100) + "%"}
+              {r.planDistanceM != null && ` (${(r.planDistanceM / 1000).toFixed(1)} из ${(st.distance / 1000).toFixed(1)} км)`}</>
+          ) : r?.planDurationSec && r.planDistanceM && r.provider !== "haversine" ? (
+            <>План {fmtDurMin(r.planDurationSec / 60)} · факт {fmtDurMin(st.activeDurationSec / 60)}
+              {st.activeDurationSec > 0 && ` · ${st.activeDurationSec >= r.planDurationSec ? "+" : "−"}${fmtDurMin(Math.abs(st.activeDurationSec - r.planDurationSec) / 60)}`}</>
+          ) : "Нет дорожного прогноза"}
+        </b>
+      </div>
       {trip.sessionCount > 1 || (st.fragments ?? []).length > 1 ? (
         <>
           <div className="frag-head">

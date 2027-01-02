@@ -83,3 +83,16 @@ export function plausibleIntervalM(
   const d = haversineM(lat1, lon1, lat2, lon2);
   return d / dtSec > vMaxMs ? 0 : d;
 }
+
+// Retain slow traffic. Suppress only stationary jitter inside the accuracy
+// envelope. A gap without motion evidence is not a measured road distance.
+export function activeIntervalM(
+  meters: number, state: string, a: { speed: number | null; accuracy: number | null },
+  b: { speed: number | null; accuracy: number | null }
+): number {
+  if (state === "gap" || !Number.isFinite(meters)) return 0;
+  if (state === "idle" && a.speed != null && b.speed != null &&
+      Math.max(a.speed, b.speed) < 0.3 && Math.min(a.speed, b.speed) >= 0 &&
+      meters <= Math.max(a.accuracy ?? 0, b.accuracy ?? 0)) return 0;
+  return meters;
+}

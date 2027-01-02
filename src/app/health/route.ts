@@ -48,7 +48,7 @@ export async function GET(request: NextRequest) {
   // сутки не кончились. Снятие — успешным чтением строк (db-d1.toResultSet)
   // или полуночью UTC; ноль дополнительной квоты на сам индикатор.
   const quota = d1QuotaSnapshot();
-  set("d1_quota_read_exhausted", quota.readExhausted ? 1 : 0, "D1 daily READ quota exhausted (sticky flag, m-20)");
+
   set("d1_quota_write_exhausted", quota.writeExhausted ? 1 : 0, "D1 daily WRITE quota exhausted (sticky flag, m-20)");
   // v2.41.0 (P1, m-21): метр шлюза НЕ фатален — /health не падает из-за
   // наблюдаемости; сбой канала = meter: null (деградация честная)
@@ -56,9 +56,13 @@ export async function GET(request: NextRequest) {
   if (meter != null) {
     set("d1_day_rows_read", meter.rowsRead, "Daily D1 rows_read from gateway KV meter (authoritative, m-21)");
   }
-  if (quota.readExhausted) {
+  const gatewayAt = meter?.quotaExhaustedAt;
+  const readAt = quota.readExhaustedAt ?? (gatewayAt && gatewayAt.slice(0,10) === new Date().toISOString().slice(0,10) ? gatewayAt : null);
+  const exhausted = quota.readExhausted || Boolean(readAt);
+  set("d1_quota_read_exhausted", exhausted ? 1 : 0, "Daily read limit reached locally or at gateway");
+  if (exhausted) {
     dbStatus = "degraded";
-    const since = quota.readExhaustedAt ? quota.readExhaustedAt.slice(11, 16) : "??";
+    const since = readAt ? readAt.slice(11, 16) : "??";
     dbError = `D1 daily READ quota exhausted since ${since} UTC (resets 00:00 UTC; connectivity probe passed — data reads will fail until reset, m-20)`;
   } else if (quota.writeExhausted && dbStatus === "ok") {
     dbStatus = "degraded";
@@ -81,7 +85,7 @@ export async function GET(request: NextRequest) {
     // v2.41.0 (P1, m-21): + авторитетный метр шлюза (rowsReadToday — сумма
     // ВСЕХ чтений через шлюз за UTC-сутки, включая другие изоляты/backup/cron)
     d1Quota: {
-      readExhaustedAt: quota.readExhaustedAt,
+      readExhaustedAt: readAt,
       writeExhaustedAt: quota.writeExhaustedAt,
       ...(meter != null
         ? {

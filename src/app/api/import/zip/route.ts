@@ -11,7 +11,7 @@ import { inc } from "@/lib/metrics";
 import { writeAudit } from "@/lib/audit";
 import { randomUUID } from "crypto";
 import { parseTimestamp } from "@/lib/parse-timestamp"; // v2.11.0 (C-12): ISO-время в CSV
-import { parseCsvRecords } from "@/lib/csv-records"; // v2.38.2 (ревью F49): RFC-4180-парсер — кавычки, ""-экранирование, разделители внутри кавычек
+import { parseCsvRecords, findCol } from "@/lib/csv-records"; // v2.38.2 (ревью F49): RFC-4180-парсер — кавычки, ""-экранирование, разделители внутри кавычек
  // v2.38.2 (ревью F45): единый порог точности точек (100 м)
 import { z } from "zod"; // v2.38.2 (ревью F45): валидация deviceId/deviceName из Metadata.csv
 import { zipDefaultDeviceId, zipImportClientId, isUniqueConstraintError } from "@/lib/import-idempotency"; // v2.40.4 (ревью M-1): идемпотентность
@@ -32,13 +32,6 @@ const zZipImportMeta = z.object({
   deviceName: z.string().regex(/^[^\n\r]{1,128}$/, "deviceName must be 1-128 chars without line breaks"),
 });
 
-function findCol(headers: string[], names: string[]): number {
-  for (const n of names) {
-    const i = headers.findIndex((h) => h === n || h.includes(n));
-    if (i >= 0) return i;
-  }
-  return -1;
-}
 
 // v3.3 (CR-J, ревью J-B1): zip-бомба — КАП ВО ВРЕМЯ РАСПАКОВКИ, не после.
 // Прежний код верил declared entry.header.size (контроль ОТПРАВИТЕЛЯ) и
@@ -233,7 +226,7 @@ export async function POST(request: NextRequest) {
     const iLat = findCol(csv.headers, ["latitude", "lat"]);
     const iLon = findCol(csv.headers, ["longitude", "lon", "lng"]);
     const iTime = findCol(csv.headers, ["time", "timestamp"]);
-    const iSpeed = findCol(csv.headers, ["speed"]);
+    const iSpeed = findCol(csv.headers, ["speed", "speed_mps", "speed_ms"]);
     const iAlt = findCol(csv.headers, ["altitude", "alt"]);
     const iAcc = findCol(csv.headers, ["horizontalaccuracy", "accuracy", "horizontal_accuracy"]);
     const iBearing = findCol(csv.headers, ["bearing", "heading", "course"]);

@@ -4,7 +4,7 @@ import { findExistingSession } from "@/lib/idempotency";
 // Ожидаемые колонки (case-insensitive, любым разделителем , или ;): lat, lon, speed, altitude, accuracy, timestamp, bearing, device_id, client_id, device_name.
 // timestamp может быть: epoch ms, epoch ns, ISO8601.
 import { parseTimestamp } from "@/lib/parse-timestamp"; // v2.11.0: общий парсер времени (ISO/нс/мкс/мс/с)
-import { parseCsvRecords } from "@/lib/csv-records"; // v2.38.2 (ревью F49): RFC-4180-парсер — кавычки, ""-экранирование, разделители внутри кавычек
+import { parseCsvRecords, findCol } from "@/lib/csv-records"; // v2.38.2 (ревью F49): RFC-4180-парсер — кавычки, ""-экранирование, разделители внутри кавычек
 import { NextRequest } from "next/server";
 import { db, isD1QuotaError } from "@/lib/db";
 import { authorizeRequest } from "@/lib/auth";
@@ -23,13 +23,6 @@ const writeLock = pLimit(1);
 // общим RFC-4180-парсером csv-records.ts (паритет с ZIP-импортом): запятые в
 // device_name/notes больше не сдвигают колонки.
 
-function findCol(headers: string[], names: string[]): number {
-  for (const n of names) {
-    const i = headers.findIndex((h) => h === n || h.includes(n));
-    if (i >= 0) return i;
-  }
-  return -1;
-}
 
 // v2.11.0: парсер времени вынесен в lib/parse-timestamp (общий с ZIP-импортом)
 function finiteOrUndefined(raw: string): number | undefined {
@@ -63,9 +56,9 @@ export async function POST(request: NextRequest) {
 
     const iLat = findCol(headers, ["lat", "latitude"]);
     const iLon = findCol(headers, ["lon", "lng", "longitude"]);
-    const iSpeed = findCol(headers, ["speed"]);
+    const iSpeed = findCol(headers, ["speed", "speed_mps", "speed_ms"]);
     const iAlt = findCol(headers, ["alt", "altitude", "elevation"]);
-    const iAcc = findCol(headers, ["acc", "accuracy"]);
+    const iAcc = findCol(headers, ["horizontalaccuracy", "accuracy", "acc"]);
     const iTs = findCol(headers, ["ts", "timestamp", "time", "date"]);
     const iBearing = findCol(headers, ["bearing", "heading", "course"]);
     const iDevice = findCol(headers, ["device_id", "deviceid", "device"]);

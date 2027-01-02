@@ -127,3 +127,22 @@ export function parseCsvRecords(text: string): CsvTable {
   const rows = nonEmpty.slice(1).map((r) => r.map((c) => c.trim()));
   return { headers, rows };
 }
+
+// Prefer exact aliases across the entire header before matching unit suffixes.
+// SensorLogger puts speedAccuracy and bearingAccuracy before the actual readings.
+export function findCol(headers: string[], names: string[]): number {
+  const clean = (s: string) => s.toLowerCase().replace(/[ _-]/g, "");
+  const keys = headers.map(clean);
+  for (const n of names) {
+    const i = keys.indexOf(clean(n));
+    if (i >= 0) return i;
+  }
+  for (const n of names) {
+    const i = headers.findIndex(h => {
+      const field = clean(h.split("(")[0].split("[")[0]);
+      return field === clean(n);
+    });
+    if (i >= 0) return i;
+  }
+  return -1;
+}

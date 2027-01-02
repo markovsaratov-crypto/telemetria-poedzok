@@ -36,6 +36,7 @@ export interface RouteResult {
   polyline: [number, number][];
   segments: RouteSegment[];
   cached?: boolean;
+  diagnostics?: string[];
   trafficMode?: string;
   trafficFetched?: boolean;
   trafficUtc?: string;
@@ -56,11 +57,13 @@ async function route2Gis(
   startLon: number,
   endLat: number,
   endLon: number,
-  departAtMs?: number
+  departAtMs: number | undefined,
+  diagnostics: string[]
 ): Promise<RouteResult | null> {
   const key = getSettingSync("TWO_GIS_API_KEY");
-  if (!key) return null;
+  if (!key) { diagnostics.push("2gis:unconfigured"); return null; }
   if (!checkCircuit("2gis")) {
+    diagnostics.push("2gis:circuit");
     logger.warn("2ГИС circuit open, skip", { provider: "2gis" });
     return null;
   }
@@ -77,12 +80,14 @@ async function route2Gis(
     });
     if (!res.ok) {
       recordFailure("2gis");
+      diagnostics.push(`2gis:http-${res.status}`);
       logger.warn("2ГИС non-ok", { status: res.status });
       return null;
     }
     const route = routingV7Result(await res.json());
     if (!route) {
       recordFailure("2gis");
+      diagnostics.push("2gis:invalid");
       logger.warn("2ГИС invalid routing response", { provider: "2gis" });
       return null;
     }
@@ -166,6 +171,7 @@ async function route2Gis(
     };
   } catch (err) {
     recordFailure("2gis");
+    diagnostics.push("2gis:fetch-error");
     logger.warn("2ГИС error", { error: err instanceof Error ? err.name : "unknown" });
     return null;
   }
@@ -175,14 +181,16 @@ async function routeOsrm(
   startLat: number,
   startLon: number,
   endLat: number,
-  endLon: number
+  endLon: number,
+  diagnostics: string[]
 ): Promise<RouteResult | null> {
-  if (!checkCircuit("osrm")) return null;
+  if (!checkCircuit("osrm")) { diagnostics.push("osrm:circuit"); return null; }
   try {
     const base = getSettingSync("OSRM_BASE_URL") || env().OSRM_BASE_URL;
     const url = `${base}/route/v1/driving/${startLon},${startLat};${endLon},${endLat}?overview=full&geometries=geojson&steps=true`;
     const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
     if (!res.ok) {
+      diagnostics.push(`osrm:http-${res.status}`);
       recordFailure("osrm");
       return null;
     }
@@ -212,7 +220,8 @@ async function routeOsrm(
     };
   } catch (err) {
     recordFailure("osrm");
-    logger.warn("OSRM error", { error: err instanceof Error ? err.message : String(err) });
+    diagnostics.push("osrm:fetch-error");
+    logger.warn("OSRM error", { error: err instanceof Error ? err.name : "unknown" });
     return null;
   }
 }
@@ -261,15 +270,17 @@ export async function routeRequest(
   const cacheKey = routeCacheKey(startLat, startLon, endLat, endLon, departAtMs);
   const cached = routeCacheGet(cacheKey);
   if (cached) return cached;
-  const r1 = await route2Gis(startLat, startLon, endLat, endLon, departAtMs);
+  const diagnostics: string[] = [];
+  const r1 = await route2Gis(startLat, startLon, endLat, endLon, departAtMs, diagnostics);
   if (r1) {
     routeCachePut(cacheKey, r1);
     return r1;
   }
-  const r2 = await routeOsrm(startLat, startLon, endLat, endLon);
+  const r2 = await routeOsrm(startLat, startLon, endLat, endLon, diagnostics);
   if (r2) {
+    r2.diagnostics = diagnostics;
     routeCachePut(cacheKey, r2);
     return r2;
   }
-  return routeHaversine(startLat, startLon, endLat, endLon);
+  return { ...routeHaversine(startLat, startLon, endLat, endLon), diagnostics };
 }

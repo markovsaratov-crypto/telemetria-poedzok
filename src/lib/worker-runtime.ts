@@ -17,7 +17,8 @@ import { computeRouteHash, type RouteHashCoord, type RouteHashResult } from "./r
 // v2.38.2 (ревью F60): гигиена точек БД перед routing-legs — порог точности
 // и парсер времени из КАНОНИЧЕСКОГО конвейера (read-only import; файлы чужих
 // зон kpi.ts/parse-timestamp.ts не редактировались).
-import { MAX_TRUSTED_ACCURACY_M } from "./kpi";
+import { getSetting } from "./settings";
+import { MAX_TRUSTED_ACCURACY_M, normalizeSessionSpeeds } from "./kpi";
 import { parseTimestamp } from "./parse-timestamp";
 
 // P0-фикс v2.9.10 (Render build failure — финальная версия без костылей):
@@ -258,7 +259,7 @@ async function pollJobs(rt: WorkerRuntime, batchSize: number): Promise<JobWithPo
       }
       // Конкатенированный поток поездки (asc по timestamp, склейка записей)
       const pts = trip.sessionIds
-        .flatMap((sid) => tripPoints.get(sid) ?? [])
+        .flatMap((sid) => normalizeSessionSpeeds(tripPoints.get(sid) ?? []))
         .sort((a, b) => a.timestamp - b.timestamp);
       if (pts.length < 2) {
         await libsql.execute({ sql: `UPDATE TrafficJob SET status = 'dead', error = 'trip has <2 points', updatedAt = ? WHERE id = ?`, args: [now, c.id] });
@@ -355,7 +356,7 @@ async function pollJobs(rt: WorkerRuntime, batchSize: number): Promise<JobWithPo
       await libsql.execute({ sql: `UPDATE TrafficJob SET status = 'dead', error = 'session not found', updatedAt = ? WHERE id = ?`, args: [now, c.id] });
       continue;
     }
-    const allPoints = pointsMap.get(c.sessionId as string) || [];
+    const allPoints = normalizeSessionSpeeds(pointsMap.get(c.sessionId as string) ?? []);
     // v2.16.0 (B-10): активное окно — КАНОНИЧЕСКИЙ §4.11 (state machine из
     // active-trip.ts), как во всех метриках/UI. Раньше здесь была третья
     // расходящаяся реализация «first speed>0 … last speed>0» — маршрутная
@@ -568,6 +569,7 @@ async function processOneJob(job: JobWithPoints, parentRequestId: string) {
         let legDirectM = 0;
         let allTraffic = true;
         const providers = new Set<string>();
+        const diagnostics: string[] = [];
         const segments: RouteSegment[] = [];
         for (const leg of selected) {
           // v2.33.0: utc = момент начала leg (пробки 2ГИС на этот момент)
@@ -577,6 +579,7 @@ async function processOneJob(job: JobWithPoints, parentRequestId: string) {
           durationSec += r.durationSec;
           allTraffic = allTraffic && !!r.trafficFetched;
           providers.add(r.provider);
+          if (r.diagnostics) diagnostics.push(...r.diagnostics);
           legDirectM += haversineM(leg.startLat, leg.startLon, leg.endLat, leg.endLon);
           if (Array.isArray(r.segments)) segments.push(...r.segments);
         }
@@ -602,6 +605,7 @@ async function processOneJob(job: JobWithPoints, parentRequestId: string) {
           polyline: [],
           segments,
           trafficFetched: allTraffic,
+          diagnostics,
           legCount: selected.length,
           legDirectM: Math.round(legDirectM),
         };
@@ -714,6 +718,8 @@ async function pollOnce(rt: WorkerRuntime) {
   try {
     const jobs = await pollJobs(rt, env().WORKER_BATCH_SIZE);
     if (jobs.length > 0) {
+      // Await DB overrides once per active batch, before the synchronous routing chain.
+      if (jobs.some(job => job.session.gpsPoints.length > 1)) await getSetting("TWO_GIS_API_KEY");
       logger.info("polled jobs", { requestId, workerId: rt.workerId, count: jobs.length });
       const limit = pLimit(env().WORKER_MAX_CONCURRENCY);
       // v2.38.2 (F61): rt.inFlight ведётся по-настоящему — reclaim в pollJobs

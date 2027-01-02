@@ -1611,7 +1611,22 @@ function TripEntryCard({
 }) {
   const stats = useTripStats(trip.id, { enabled: isOpen || trip.status === "recording", live: trip.status === "recording" });
   const st = stats.data ?? null;
-  const dest = useReverseGeocode(trip.endLat ?? null, trip.endLon ?? null);
+  const card = React.useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = React.useState(false);
+  React.useEffect(() => {
+    const node = card.current;
+    if (!node || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry?.isIntersecting) {
+        setVisible(true);
+        observer.disconnect();
+      }
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+  const addressEnabled = visible || isOpen;
+  const dest = useReverseGeocode(addressEnabled ? trip.endLat : null, addressEnabled ? trip.endLon : null);
   const destShort = dest.data?.short ?? null;
   const start = new Date(trip.spanStart);
   const dd = String(start.getDate()).padStart(2, "0");
@@ -1629,7 +1644,7 @@ function TripEntryCard({
       ? `${trip.sessionCount} ${pluralRu(trip.sessionCount, ["запись", "записи", "записей"])} · считаем…`
       : noMovement
         ? `${fmtNumber(points)} ${pluralRu(points, ["точка", "точки", "точек"])} · нет данных о движении`
-        : `${(distKm ?? 0).toFixed(1).replace(".", ",")} км · ${fmtDurMin((summary.activeDurationSec ?? 0) / 60)} · ${fmtNumber(points)} ${pluralRu(points, ["точка", "точки", "точек"])}`;
+        : `${(distKm ?? 0).toFixed(1).replace(".", ",")} км · ${fmtDurMin((summary.activeDurationSec ?? 0) / 60)} в движении · ${fmtNumber(points)} ${pluralRu(points, ["точка", "точки", "точек"])}`;
 
   const title =
     destShort != null ? (
@@ -1655,6 +1670,7 @@ function TripEntryCard({
 
   return (
     <div
+      ref={card}
       className={`trip ${isOpen ? "open" : ""}`}
       style={TRIP_CARD_CV_STYLE} /* v2.39.0 (§A5): пропуск рендера вне вьюпорта */
     >
@@ -1726,7 +1742,21 @@ function TripEntryCard({
         </div>
         <i className="chev">›</i>
       </div>
-      {isOpen && stats.isError && !st ? <button type="button" onClick={() => void stats.refetch()}>Повторить загрузку поездки</button> : isOpen ? <TripEntryBody trip={trip} st={st} /> : null}
+      {isOpen && (st ? <TripEntryBody trip={trip} st={st} /> : (
+        <div className="trip-body">
+          <div className="seg-total">
+            <span>Старт</span><b>{start.toLocaleString("ru-RU")}</b>
+            <span>Финиш</span><b>{trip.spanEnd ? new Date(trip.spanEnd).toLocaleString("ru-RU") : trip.status === "recording" ? "идёт запись" : "—"}</b>
+          </div>
+          {trip.durationSec != null && <p>Всего с остановками · {fmtDurMin(trip.durationSec / 60)}</p>}
+          {stats.isFetching ? <p role="status">Загрузка детальной статистики…</p> : (
+            <div role="status">
+              <p>Детальная статистика недоступна. Показаны данные из списка поездок.</p>
+              <button type="button" onClick={() => void stats.refetch()}>Повторить загрузку поездки</button>
+            </div>
+          )}
+        </div>
+      ))}
     </div>
   );
 }
@@ -1736,7 +1766,7 @@ function TripEntryBody({
   st,
 }: {
   trip: import("@/lib/api-client").TripListItem;
-  st: import("@/lib/api-client").TripStats | null;
+  st: import("@/lib/api-client").TripStats;
 }) {
   // «откуда → куда»: адреса первой/последней активной точки поездки (ТЗ §11 —
   // адрес старта теперь показывается, раньше — только финиш)
@@ -1757,17 +1787,6 @@ function TripEntryBody({
         minute: "2-digit",
       })
     : null;
-
-  if (!st) {
-    return (
-      <div className="trip-body">
-        <p style={{ fontSize: 12, color: "var(--muted)", margin: 0 }}>
-          Загрузка детальной статистики ({trip.sessionCount}{" "}
-          {pluralRu(trip.sessionCount, ["запись", "записи", "записей"])})…
-        </p>
-      </div>
-    );
-  }
 
   const avgKmh = st.avgSpeed != null ? st.avgSpeed * 3.6 : null;
   const maxKmh = st.maxSpeed != null ? st.maxSpeed * 3.6 : null;

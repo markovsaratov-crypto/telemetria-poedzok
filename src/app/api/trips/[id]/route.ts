@@ -20,11 +20,34 @@ import { dataScopeFor } from "@/lib/scope";
 import { json } from "@/lib/http-utils";
 import { logger } from "@/lib/logger";
 import { tripsEnabled } from "@/lib/trip-grouping";
-import { loadTripById, computeTripStats } from "@/lib/trip-stats";
+import { composeRoute } from "@/lib/session-stats";
+import { loadTripById, computeTripStats, loadPlanFactsByTrip, type TripRow } from "@/lib/trip-stats";
 import { trackLatency } from "@/lib/latency";
 import { writeAudit } from "@/lib/audit";
 import { inc } from "@/lib/metrics";
 import { env } from "@/lib/env";
+
+// Only the card uses this projection. Analytics still receives the full GPS profile.
+async function cardSnapshot(t: TripRow) {
+  if (t.status !== "completed" || !t.statsComputedAt || !t.spanEnd ||
+      t.pointCountActual == null || t.distanceM == null || t.activeDurationSec == null ||
+      t.movingTimeSec == null || t.idleTimeSec == null || t.gapTimeSec == null ||
+      t.maxSpeedMs == null) return null;
+  const span = Date.parse(t.spanEnd) - Date.parse(t.spanStart);
+  if (!Number.isFinite(span) || span < 0) return null;
+  const pauses = t.interFragmentGapSec ?? 0;
+  const avgSpeed = t.activeDurationSec > 0 ? t.distanceM / t.activeDurationSec : null;
+  const facts = await loadPlanFactsByTrip([t.id]);
+  return {
+    tripId: t.id, distance: t.distanceM, pointCount: t.pointCountActual,
+    duration: Math.round(span / 1000), activeDurationSec: t.activeDurationSec,
+    movingTime: t.movingTimeSec, idleTime: t.idleTimeSec,
+    gapTime: Math.max(0, t.gapTimeSec - pauses), interFragmentGapSec: pauses,
+    avgSpeed, maxSpeed: t.maxSpeedMs,
+    route: composeRoute(facts.get(t.id), t.distanceM, t.activeDurationSec, avgSpeed),
+    snapshot: true,
+  };
+}
 
 export async function GET(
   request: NextRequest,
@@ -49,7 +72,9 @@ export async function GET(
       (scope.mode === "own" && trip.userId === scope.userId);
     if (!visible) return json({ error: "Not found" }, 404, { "X-Request-Id": requestId });
 
-    const payload = await computeTripStats(trip);
+    const card = request.nextUrl.searchParams.get("view") === "card";
+    const snapshot = card ? await cardSnapshot(trip) : null;
+    const payload = snapshot ?? await computeTripStats(trip);
     if (payload == null) {
       return json({ tripId: id, pointCount: 0, distance: 0, duration: 0, avgSpeed: null, maxSpeed: null }, 200, { "X-Request-Id": requestId });
     }
@@ -57,7 +82,7 @@ export async function GET(
     // Фрагменты: записи состава (лёгкие поля — таблица в раскрытой карточке)
     let fragments: Array<Record<string, unknown>> = [];
     try {
-      if (trip.sessionIds.length > 0) {
+      if (trip.sessionIds.length > 0 && (!snapshot || trip.sessionIds.length > 1)) {
         const ph = trip.sessionIds.map(() => "?").join(", ");
         const res = await libsql.execute({
           sql: `SELECT id, deviceId, deviceName, startTime, endTime, pointCount, status

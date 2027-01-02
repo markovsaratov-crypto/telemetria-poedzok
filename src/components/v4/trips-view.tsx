@@ -1918,7 +1918,7 @@ function TripEntryBody({
         <span>{source ?? "Маршрут"} · {traffic ? "с учётом пробок по статистике" : "пробки не подтверждены"}</span>
         <b>
           {r?.planComparable === false ? (
-            <>План недоступен · покрытие {r.planCoverage == null ? "недостаточно" : Math.round(r.planCoverage * 100) + "%"}
+            <>План недоступен · совпадение пути {r.planCoverage == null ? "не проверено" : Math.round(r.planCoverage * 100) + "%"}
               {r.planDistanceM != null && ` (${(r.planDistanceM / 1000).toFixed(1)} из ${(st.distance / 1000).toFixed(1)} км)`}</>
           ) : r?.planDurationSec && r.planDistanceM && r.provider !== "haversine" ? (
             <>План {fmtDurMin(r.planDurationSec / 60)} · факт {fmtDurMin(st.activeDurationSec / 60)}

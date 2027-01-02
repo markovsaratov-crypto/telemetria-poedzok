@@ -3,7 +3,10 @@ type Fix = {lat:number; lon:number};
 // Ordered matching at equal distance intervals. Never use a straight-line
 // fallback as evidence for matching roads. Bound work independently of GPS Hz.
 function samples(path: readonly Fix[], scale: number) {
-  if (path.length < 2) return [];
+  if (path.length < 2 || path.some(({lat, lon}) =>
+    !Number.isFinite(lat) || Math.abs(lat) > 90 ||
+    !Number.isFinite(lon) || Math.abs(lon) > 180
+  )) return [];
   const dist = [0];
   for (let i=1;i<path.length;i++) {
     const a=path[i-1], b=path[i];
